@@ -1,0 +1,12 @@
+{
+  "name": "skysuite-tools",
+  "owner": { "name": "SkySuite", "url": "https://skysuite.ai" },
+  "description": "SkySuite add-ons for Claude Code.",
+  "plugins": [
+    {
+      "name": "skysuite-bar",
+      "source": "./plugins/skysuite-bar",
+      "description": "The SkySuite bar for Claude Code: Deals, To-dos and Knowledge buttons above the prompt and an Activity view. Needs the SkySuite plugin or connector."
+    }
+  ]
+}

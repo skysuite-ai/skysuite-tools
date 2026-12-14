@@ -1,0 +1,12 @@
+{
+  "name": "skysuite-bar",
+  "displayName": "SkySuite bar",
+  "version": "1.0.0",
+  "description": "The SkySuite bar for Claude Code: Deals, To-dos and Knowledge buttons above the prompt, an Activity view of what the session did with SkySuite, and optional checks of your company's rules before emails, meetings and setup changes (off by default). Works alongside the official SkySuite plugin.",
+  "author": { "name": "SkySuite", "url": "https://skysuite.ai" },
+  "homepage": "https://skysuite.ai/claude",
+  "repository": "https://github.com/skysuite-ai/skysuite-tools",
+  "license": "MIT",
+  "keywords": ["skysuite", "commercial real estate", "status bar"],
+  "types": "./types/index.d.ts"
+}
