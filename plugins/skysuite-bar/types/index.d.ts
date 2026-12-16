@@ -32,6 +32,10 @@ declare module 'claude-code' {
       agents: Shaped<AgentList>
       /** Agents a route note already suggested this session (one note per agent). */
       routed: Shaped<string[]>
+      /** Tokens Claude read this session: each response's input added up. */
+      tokensRead: Shaped<number>
+      /** The agent the person picked in the bar ('' = Auto). */
+      chosen: Shaped<string>
     }
   }
 }
