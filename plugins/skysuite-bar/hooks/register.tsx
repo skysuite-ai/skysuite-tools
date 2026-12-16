@@ -853,10 +853,14 @@ export const register: Register = on => {
     // The icon sits inside the button: a plain (chromeless) card whose own grey Box is the button, so the
     // desktop does not wrap it in its taller native button and the bar keeps its one-line height.
     const Svg = 'Svg' in ui ? ui.Svg : undefined
+    // Rounded corners where the surface draws boxes (not the terminal, where a border costs two rows).
+    // The border takes the box's own fill, so it reads as a rounded shape rather than an outline.
+    const roundOk = !!Svg && (e as any).surface !== 'terminal'
+    const round = (fill?: string) => (roundOk && fill ? { borderStyle: 'round', borderColor: fill } : {})
     const nav = (key: string, label: string, icon: string, onPress: () => void, dim?: boolean, color?: string) =>
       Svg ? (
         <Button key={key} label={label} plain onPress={onPress}>
-          <Box key={`${key}-pill`} flexDirection="row" alignItems="center" gap={1} paddingX={1} backgroundColor={pc ? pc.bg : '#EBEBEB'} hover={{ backgroundColor: pc ? '#FFFFFF' : '#E0E0E0' }}>
+          <Box key={`${key}-pill`} flexDirection="row" alignItems="center" gap={1} paddingX={1} backgroundColor={pc ? pc.bg : '#EBEBEB'} {...round(pc ? pc.bg : '#EBEBEB')} hover={{ backgroundColor: pc ? '#FFFFFF' : '#E0E0E0', ...(roundOk ? { borderColor: pc ? '#FFFFFF' : '#E0E0E0' } : {}) }}>
             <Svg source={navIcon(icon)} alt={label} width={12} height={12} />
             <Text dimColor={dim} color={color}>{label}</Text>
           </Box>
@@ -940,7 +944,7 @@ export const register: Register = on => {
       )
     }
     return (
-      <Box flexDirection="column" padding={pc ? 'xs' : 0} backgroundColor={pc?.bg}>
+      <Box flexDirection="column" padding={pc ? 'xs' : 0} backgroundColor={pc?.bg} {...round(pc?.bg)}>
         <Box flexDirection="row" gap={1} alignItems="center">
           <Text color="#2E9BF0" bold>☁ SkySuite</Text>
           {nav('sky-pipe', 'Deals', NAV_ICONS.deals, show('list_pipeline', 'Deals'))}
@@ -949,7 +953,7 @@ export const register: Register = on => {
           <Box flexGrow={1} />
           {picked && pc ? (
             <Button key="sky-agents" label={`Talking to ${picked.name}`} plain onPress={toggleAgents}>
-              <Box key="sky-agents-pill" flexDirection="row" alignItems="center" paddingX={1} backgroundColor={pc.fg}>
+              <Box key="sky-agents-pill" flexDirection="row" alignItems="center" paddingX={1} backgroundColor={pc.fg} {...round(pc.fg)}>
                 <Text color="#FFFFFF" bold>{`● ${picked.name}${pickOpen ? ' ▾' : ' ▸'}`}</Text>
               </Box>
             </Button>
@@ -973,7 +977,7 @@ export const register: Register = on => {
                   const isOn = !!picked && norm(picked.name) === norm(a.name)
                   return Svg ? (
                     <Button key={`sky-agent-${i}`} label={a.name} plain onPress={choose(a.name)}>
-                      <Box key={`sky-agent-${i}-pill`} flexDirection="row" alignItems="center" gap={1} paddingX={1} backgroundColor={isOn ? c.fg : c.bg}>
+                      <Box key={`sky-agent-${i}-pill`} flexDirection="row" alignItems="center" gap={1} paddingX={1} backgroundColor={isOn ? c.fg : c.bg} {...round(isOn ? c.fg : c.bg)}>
                         <Text color={isOn ? '#FFFFFF' : c.fg} bold>{`${isOn ? '✓ ' : ''}${a.name}`}</Text>
                         {a.role ? <Text color={isOn ? '#FFFFFF' : undefined} dimColor={!isOn}>{short(a.role, 30)}</Text> : null}
                       </Box>
