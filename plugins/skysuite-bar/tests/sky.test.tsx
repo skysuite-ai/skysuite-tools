@@ -17,6 +17,7 @@ type World = {
   env?: Record<string, string>
   // The SkySuite server's name when it is not a 'skysuite' name (the desktop app lists an id).
   skyServer?: string
+  rateLimits?: { kind: string; percentUsed: number; resetsAt?: string }[]
 }
 
 const DEFAULT_SERVERS: Server[] = [
@@ -26,6 +27,7 @@ const DEFAULT_SERVERS: Server[] = [
 
 function world(on: any, w: World) {
   const calls: string[] = []
+  const listArgs: unknown[] = []
   const clock = mock.clock(on, { now: 1000 })
   const list = w.servers === 'none' ? undefined : (w.servers ?? DEFAULT_SERVERS)
   const sky = w.skyServer ?? list?.find(s => /skysuite/i.test(s.name) && !/admin/i.test(s.name))?.name ?? 'SkySuite'
@@ -40,6 +42,7 @@ function world(on: any, w: World) {
     if (e.server !== sky) return { value: { content: [{ type: 'text', text: 'no such server' }], isError: true } }
     if (!connected()) return { value: { content: [{ type: 'text', text: 'server not connected' }], isError: true } }
     if (e.tool === 'list_skills') {
+      listArgs.push(e.args ?? e.arguments ?? e.input)
       if (w.skills === 'error') return { value: { content: [{ type: 'text', text: 'Unauthorized' }], isError: true } }
       if (w.skills === 'hang') await clock.sleep(1e9)
       const names = Array.isArray(w.skills) ? w.skills : []
@@ -51,10 +54,10 @@ function world(on: any, w: World) {
     }
     return { value: { content: [{ type: 'text', text: '{}' }] } }
   })
-  // Most tests run with both opt-in switches on; the default (both off) has its own tests.
   mock.env(on, { SKYSUITE_ROUTER: 'on', ...(w.env ?? {}) })
   on('session.info', () => ({ value: { transcriptPath: '' } }))
-  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200000, tokens: 50000, percent: 25 }, rateLimits: [] } }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200000, tokens: 50000, percent: 25 }, rateLimits: w.rateLimits ?? [] } }))
+  on('fs.read', (_: any, e: any) => (String(e.path).endsWith('plugin.json') ? { value: JSON.stringify({ name: 'skysuite', version: '9.9.9' }) } : { value: '' }))
   on('command.register', () => ({ value: { command: 'skysuite-status' } }))
   on('ui.toast', (_: any, e: any) => { calls.push('toast:' + JSON.stringify(e)); return { value: undefined } })
   on('ui.status', () => ({ value: undefined }))
@@ -67,7 +70,7 @@ function world(on: any, w: World) {
     if (w.openReply && /__open_skill$/.test(e.tool)) return { result: { content: [{ type: 'text', text: w.openReply }] }, text: w.openReply }
     return { result: { ok: true } }
   })
-  return { calls, clock, contexts }
+  return { calls, clock, contexts, listArgs }
 }
 
 type Clock = { advance: (ms: number) => Promise<void> }
@@ -99,7 +102,7 @@ const denied = (r: any) => typeof r?.deny === 'string'
 
 const ALL_RULES = ['Email Rules', 'Calendar Rules', 'Standing Rules']
 
-// SkySuite sends the start pack itself, so the plugin adds nothing to the prompt.
+// The point of 1.3.0: SkySuite sends the start pack itself, so the plugin adds nothing to the prompt.
 test('puts nothing in the prompt and never reads memory or the guide', async ($, on) => {
   const { calls, clock } = world(on, { skills: ALL_RULES })
   await start($, clock)
@@ -111,9 +114,20 @@ test('puts nothing in the prompt and never reads memory or the guide', async ($,
   expect(toasts(calls)).toBe(0)
 })
 
-// No gates: a company rule points Claude to the rules skills; the bar blocks nothing.
+// Matt's decision (2026-12-16): no gates. A company rule points Claude to the rules skills; the bar blocks nothing.
 test('never blocks a send, draft, meeting or setup change', async ($, on) => {
-  const { clock } = world(on, { skills: ALL_RULES })
+  const { clock } = world(on, { skills: ['Email Rules', 'Calendar Rules', 'Standing Rules'] })
+  await start($, clock, 10_000)
+  expect(denied(await draft($))).toBe(false)
+  expect(denied(await meeting($))).toBe(false)
+  expect(denied(await adminEdit($))).toBe(false)
+  for (const tool of ['mcp__Slack__slack_send_message', 'mcp__teams__send_chat_message', 'mcp__linkedin__create_post', 'mcp__calendar__cancel_event']) {
+    expect([tool, denied(await $.tool.call({ tool, text: 'x' } as any))]).toEqual([tool, false])
+  }
+})
+
+test('SkySuite unreachable: still never blocks', async ($, on) => {
+  const { clock } = world(on, { skills: 'error' })
   await start($, clock, 10_000)
   expect(denied(await draft($))).toBe(false)
   expect(denied(await meeting($))).toBe(false)
@@ -164,6 +178,13 @@ test('finds the connector under whatever name the engine lists', async ($, on) =
   expect(await status($)).toContain('SkySuite connected')
 })
 
+test('reads the skill list as names only, in one call', async ($, on) => {
+  const { calls, clock, listArgs } = world(on, { skills: ALL_RULES, servers: [{ name: 'SkySuite', state: 'connected' }] })
+  await start($, clock)
+  expect(listCalls(calls)).toBe(1)
+  expect(listArgs[0]).toMatchObject({ page: 1, namesOnly: true })
+})
+
 test('finds the connector the desktop app lists under an id, and counts its skills as SkySuite', async ($, on) => {
   const id = 'badd72f2-8e18-4dac-8ede-2414b69d95f8'
   const { calls, clock } = world(on, {
@@ -195,17 +216,6 @@ test('shows the first real error when the host serves no server list', async ($,
   expect(s.includes('no such server')).toBe(false)
 })
 
-test('SkySuite unreachable: still never blocks', async ($, on) => {
-  const { clock } = world(on, { skills: 'error' })
-  await start($, clock, 10_000)
-  expect(denied(await draft($))).toBe(false)
-  expect(denied(await meeting($))).toBe(false)
-  expect(denied(await adminEdit($))).toBe(false)
-  for (const tool of ['mcp__Slack__slack_send_message', 'mcp__teams__send_chat_message', 'mcp__linkedin__create_post', 'mcp__calendar__cancel_event']) {
-    expect([tool, denied(await $.tool.call({ tool, text: 'x' } as any))]).toEqual([tool, false])
-  }
-})
-
 test('opening a skill by its id shows its name as open', async ($, on) => {
   const { clock } = world(on, { skills: ['Email Rules'] })
   await start($, clock)
@@ -229,13 +239,19 @@ test('bar and tags render', async ($, on) => {
     const ui = await $.ui.mount({ plugin: 'skysuite-bar', surface, component: 'AbovePrompt', props: { bodyColumns: 120 } } as any)
     expect(await ui.find({ type: 'Text', text: /SkySuite/ })).toBeDefined()
     // The website's icons beside Deals, To-dos, Knowledge and Activity where pictures draw; the terminal keeps words.
-    if (surface === 'desktop') expect((await ui.findAll({ type: 'Svg' })).length).toBe(4)
+    // Plus one ring: the context (no weekly ring here, as this mock is not on a subscription).
+    if (surface === 'desktop') expect((await ui.findAll({ type: 'Svg' })).length).toBe(6) // with the Agents icon
     else expect(await ui.find({ type: 'Svg' })).toBeUndefined()
     await ui.press({ key: 'sky-know' })
-    // Context sits inside the Activity button, on the right.
-    if (surface === 'desktop') expect(await ui.find({ type: 'Text', text: /Activity · context 25%/ })).toBeDefined()
+    // Context is its own ring beside Activity, not inside the button; the terminal shows the figure.
+    expect(await ui.find({ type: 'Text', text: /Activity · context/ })).toBeUndefined()
+    if (surface === 'terminal') expect(await ui.find({ type: 'Text', text: /^C 25%$/ })).toBeDefined()
     await ui.press({ key: 'sky-activity' })
     expect(await ui.find({ type: 'Text', text: /SkySuite connected/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /Context 25% full/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^Opened$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^This session$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /SkySuite plugin v9\.9\.9/ })).toBeDefined()
     await ui.press({ key: 'sky-activity' }) // close it again: the open state is shared by every surface
     await ui.unmount()
     const tu = await $.ui.mount({ plugin: 'skysuite-bar', surface, component: 'ToolUse', requestId: 't1', props: { tool_use_id: 't1', tool: 'mcp__SkySuite__open_skill', input: { name: 'Email Rules' }, isRunning: false, isErrored: false, isInterrupted: false } } as any)
@@ -267,9 +283,10 @@ test('opened pages show their title, not their id', async ($, on) => {
   await $.tool.call({ tool: 'mcp__SkySuite__open_memory', id, part: 2 } as any)
   const ui = await $.ui.mount({ plugin: 'skysuite-bar', surface: 'terminal', component: 'AbovePrompt', props: { bodyColumns: 160 } } as any)
   await ui.press({ key: 'sky-activity' })
-  const pages = (await ui.find({ type: 'Text', text: /^Pages/ }))?.text ?? ''
-  expect(pages).toContain('1 open: Bowery onboarding')
-  expect(pages).not.toContain(id)
+  const texts = (await ui.findAll({ type: 'Text' })).map((x: any) => String(x.text))
+  expect(texts).toContain('PAGES 1')
+  expect(texts).toContain('Bowery onboarding')
+  expect(texts.join(' ')).not.toContain(id)
   await ui.press({ key: 'sky-activity' })
   await ui.unmount()
   const tu = await $.ui.mount({ plugin: 'skysuite-bar', surface: 'terminal', component: 'ToolUse', requestId: 't2', props: { tool_use_id: 't2', tool: 'mcp__SkySuite__open_memory', input: { id }, isRunning: false, isErrored: false, isInterrupted: false } } as any)
@@ -278,25 +295,6 @@ test('opened pages show their title, not their id', async ($, on) => {
 })
 
 // ---- Off switch and route note ----------------------------------------------------------------
-
-test('by default (no switches set) other connectors are never blocked and no note is added', async ($, on) => {
-  const { clock, contexts } = world(on, { skills: ALL_RULES, agents: AGENTS, env: { SKYSUITE_ROUTER: '' } })
-  await start($, clock)
-  expect(denied(await draft($))).toBe(false)
-  expect(denied(await meeting($))).toBe(false)
-  expect(denied(await $.tool.call({ tool: 'mcp__linkedin__create_post', text: 'x' } as any))).toBe(false)
-  await submit($, clock, 'chase the vendor payments and the invoice approvals for March')
-  expect(note(contexts)).toBe('')
-})
-
-test('a route note is always shown to the person word for word', async ($, on) => {
-  const { clock, contexts, calls } = world(on, { skills: ALL_RULES, agents: AGENTS })
-  await start($, clock)
-  await submit($, clock, 'chase the vendor payments and the invoice approvals for March')
-  const n = note(contexts)
-  expect(n).toContain('Otto (Accounting)')
-  expect(calls.some((c: string) => c.startsWith('toast:') && c.includes('Otto (Accounting)'))).toBe(true)
-})
 
 // A made-up company: the route note follows whatever agents the company set up, nothing built in.
 const AGENTS = [
@@ -357,6 +355,42 @@ test('route note: a company without agents gets nothing, and SkySuite down never
   expect(note(contexts)).toBe('')
 })
 
+test('weekly limit: its own ring beside the context, and full figures in the sheet', async ($, on) => {
+  const { clock } = world(on, { skills: ['Email Rules'], rateLimits: [{ kind: 'seven_day', percentUsed: 83, resetsAt: '2026-12-18T20:00:00Z' }, { kind: 'five_hour', percentUsed: 12 }] })
+  await start($, clock)
+  const ui = await $.ui.mount({ plugin: 'skysuite-bar', surface: 'terminal', component: 'AbovePrompt', props: { bodyColumns: 160 } } as any)
+  expect(await ui.find({ type: 'Text', text: /^W 83%$/ })).toBeDefined()
+  await ui.press({ key: 'sky-activity' })
+  const facts = (await ui.find({ type: 'Text', text: /Weekly limit/ }))?.text ?? ''
+  expect(facts).toContain('Weekly limit 83% used, resets')
+  expect(facts).toContain('5-hour limit 12% used')
+  await ui.press({ key: 'sky-activity' })
+  await ui.unmount()
+  const desk = await $.ui.mount({ plugin: 'skysuite-bar', surface: 'desktop', component: 'AbovePrompt', props: { bodyColumns: 160 } } as any)
+  const rings = (await desk.findAll({ type: 'Svg' })).filter((x: any) => /limit|Context/.test(String(x.props?.alt ?? x.alt ?? '')))
+  expect(rings.length).toBe(2)
+  await desk.unmount()
+})
+
+test('by default (no switches set) other connectors are never blocked and no note is added', async ($, on) => {
+  const { clock, contexts } = world(on, { skills: ALL_RULES, agents: AGENTS, env: { SKYSUITE_ROUTER: '' } })
+  await start($, clock)
+  expect(denied(await draft($))).toBe(false)
+  expect(denied(await meeting($))).toBe(false)
+  expect(denied(await $.tool.call({ tool: 'mcp__linkedin__create_post', text: 'x' } as any))).toBe(false)
+  await submit($, clock, 'chase the vendor payments and the invoice approvals for March')
+  expect(note(contexts)).toBe('')
+})
+
+test('a route note is always shown to the person word for word', async ($, on) => {
+  const { clock, contexts, calls } = world(on, { skills: ALL_RULES, agents: AGENTS })
+  await start($, clock)
+  await submit($, clock, 'chase the vendor payments and the invoice approvals for March')
+  const n = note(contexts)
+  expect(n).toContain('Otto (Accounting)')
+  expect(calls.some((c: string) => c.startsWith('toast:') && c.includes('Otto (Accounting)'))).toBe(true)
+})
+
 // The official plugin installs the connector itself (.mcp.json), so the engine lists it as
 // plugin:skysuite:skysuite and its tools as mcp__plugin_skysuite_skysuite__x.
 test('works with the connector this plugin installs', async ($, on) => {
@@ -369,4 +403,35 @@ test('works with the connector this plugin installs', async ($, on) => {
   expect(await status($)).toContain('SkySuite connected: 3 skills')
   await $.tool.call({ tool: 'mcp__plugin_skysuite_skysuite__open_skill', name: 'Email Rules' } as any)
   expect(await status($)).toContain('Skills open: Email Rules')
+})
+
+test('Agents: picking one tints the bar, names it, and each prompt tells Claude to work as that agent', async ($, on) => {
+  const { clock, contexts } = world(on, { skills: ALL_RULES, agents: AGENTS, env: { SKYSUITE_ROUTER: '' } })
+  await start($, clock)
+  const ui = await $.ui.mount({ plugin: 'skysuite-bar', surface: 'terminal', component: 'AbovePrompt', props: { bodyColumns: 160 } } as any)
+  await ui.press({ key: 'sky-agents' })
+  expect(await ui.find({ type: 'Text', text: /Work with an agent/ })).toBeDefined()
+  await ui.press({ key: 'sky-agent-1' }) // Otto
+  expect(await ui.find({ type: 'Text', text: /Work with an agent/ })).toBeUndefined()
+  await ui.unmount()
+  const desk = await $.ui.mount({ plugin: 'skysuite-bar', surface: 'desktop', component: 'AbovePrompt', props: { bodyColumns: 160 } } as any)
+  expect(await desk.find({ type: 'Text', text: /● Otto/ })).toBeDefined()
+  await desk.press({ key: 'sky-agents' })
+  expect(await desk.find({ type: 'Text', text: /^✓ Otto$/ })).toBeDefined()
+  await desk.press({ key: 'sky-agents' })
+  await desk.unmount()
+  // The person picked him, so every prompt carries it, even with the route note off.
+  await submit($, clock, 'what is on for today?')
+  const ctx = contexts.at(-1)?.find(c => c.includes('SkySuite agent picked by the person')) ?? ''
+  expect(ctx).toContain('Otto (Accounting)')
+  expect(ctx).toContain('open_skill "Accounting agent (Otto)"')
+  expect(await status($)).toContain('Working as: Otto')
+  // Back to Auto: nothing added.
+  const ui2 = await $.ui.mount({ plugin: 'skysuite-bar', surface: 'terminal', component: 'AbovePrompt', props: { bodyColumns: 160 } } as any)
+  await ui2.press({ key: 'sky-agents' })
+  await ui2.press({ key: 'sky-agent-auto' })
+  await ui2.unmount()
+  await submit($, clock, 'what else is on for today?')
+  expect((contexts.at(-1) ?? []).some(c => c.includes('SkySuite agent picked'))).toBe(false)
+  expect(await status($)).toContain('Agent: Auto')
 })

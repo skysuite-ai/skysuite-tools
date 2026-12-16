@@ -9,15 +9,19 @@ import type { AgentList, FeedItem, LoadState, SkillList } from '../types'
 //    skill to open before an email, a meeting or a client setup change, so the plugin blocks nothing.
 //    It reads the skill list only to show the bar.
 // 2. While working: a grey tag under each SkySuite action, a pop-up on saves.
-// 3. Route note: a prompt that reads like the work of one of the company's own SkySuite agents (from
+// 3. Agents: the Agents button lists the company's SkySuite agents. Picking one tints the bar in that
+//    agent's colour, and each prompt then tells Claude to work as that agent (its playbook first) until
+//    the person picks another or Auto.
+// 4. Route note (Auto only): a prompt that reads like the work of one of the company's own SkySuite agents (from
 //    list_agents: each agent's name, role and the skills it owns) gets a short note suggesting that agent's
 //    playbook. A suggestion only, once per agent per session, and silent when no agent clearly fits.
 // The bar above the prompt holds everything.
 //
 // Opt-in switch (environment variable), OFF unless the person turns it on, because the Anthropic
 // Software Directory Policy (2.E) bars interfering with other software's tools unless the user asked
-// for it: SKYSUITE_ROUTER=on turns on the route note
-// (which is also shown to the person as a pop-up each time, so nothing is added to Claude's context unseen).
+// for it: SKYSUITE_ROUTER=on turns on the route note (also shown to the person as a pop-up each time,
+// so nothing is added to Claude's context unseen). Picking an agent in the bar is the person's own
+// choice, so it needs no switch.
 
 // Loading. At session start the connector is often still connecting, so the first load waits for it
 // (backing off between tries) and only reports a failure once the wait is over.
@@ -37,11 +41,16 @@ const skills = atom({ plugin: 'skysuite-bar', key: 'skills' } as const, { status
 const tab = atom({ plugin: 'skysuite-bar', key: 'tab' } as const, '', { shape: 'tab-1' })
 const agents = atom({ plugin: 'skysuite-bar', key: 'agents' } as const, { status: 'pending', list: [] } as AgentList, { shape: 'agents-1' })
 const routed = atom({ plugin: 'skysuite-bar', key: 'routed' } as const, [] as string[], { shape: 'routed-1' })
+// Tokens Claude read this session: each response's input added up (a running total, so a reload keeps it).
+// The agent the person picked in the bar ('' = Auto: Claude decides, with the route note if it is on).
+const chosen = atom({ plugin: 'skysuite-bar', key: 'chosen' } as const, '', { shape: 'chosen-1' })
+const tokensRead = atom({ plugin: 'skysuite-bar', key: 'tokensRead' } as const, 0, { shape: 'tokensRead-1' })
 
 // The bar's icons: the SkySuite website's own (lucide) for Knowledge (Orbit), Deals (Briefcase) and To-dos
 // (ListTodo); Activity (what this session opened, saved and was stopped from, plus how full the context is)
 // takes lucide's History. Grey reads on light and dark.
 const NAV_ICONS = {
+  agents: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
   activity: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>',
   knowledge: '<circle cx="12" cy="12" r="3"/><circle cx="19" cy="5" r="2"/><circle cx="5" cy="19" r="2"/><path d="M10.4 21.9a10 10 0 0 0 9.941-15.416"/><path d="M13.5 2.1a10 10 0 0 0-9.841 15.416"/>',
   deals: '<path d="M16 20V4a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"/><rect width="20" height="14" x="2" y="6" rx="2"/>',
@@ -200,7 +209,8 @@ async function callOnce($: any, tool: string, args: Record<string, unknown>, acc
   }
   if (real) return { ok: false, error: real, real: true }
   if (plan.problem) return { ok: false, error: plan.problem, real: true }
-  return { ok: false, error: 'SkySuite connector not found or not connected yet', real: false }
+  const tried = [...plan.names, ...(tool === 'list_skills' ? plan.probe : [])]
+  return { ok: false, error: `SkySuite connector not found (tried ${short(tried.join(', ') || 'none', 120)})`, real: false }
 }
 
 async function callSkySuite($: any, tool: string, args: Record<string, unknown>): Promise<any> {
@@ -211,8 +221,6 @@ async function callSkySuite($: any, tool: string, args: Record<string, unknown>)
 
 // ---- What the bar and /skysuite-status show ---------------------------------------------------
 
-type Line = { text: string; tone?: 'good' | 'bad' | 'dim' }
-
 const isPage = (label: string) => /^(Opened a page|Saved a page)/.test(label)
 
 function connectionText(l: LoadState): string {
@@ -221,36 +229,87 @@ function connectionText(l: LoadState): string {
   return 'SkySuite is still connecting'
 }
 
-async function sessionLines($: any): Promise<Line[]> {
-  const l = await read($, load)
+// What the Activity sheet shows: two lists side by side, what was opened and what happened.
+type Item = { text: string; tone?: 'good' | 'bad' | 'dim' }
+type Sheet = { opened: { title: string; items: Item[] }[]; session: { title: string; items: Item[] }[] }
+
+async function sheet($: any): Promise<Sheet> {
   const o = await read($, opened)
   const n = await read($, lessons)
   const f = await read($, feed)
-  const out: Line[] = []
-  out.push({ text: `Connection     ${connectionText(l)}`, tone: l.status === 'ok' ? 'good' : l.status === 'failed' ? 'bad' : 'dim' })
-  out.push({ text: `Skills         ${o.length} open${o.length ? `: ${o.join(', ')}` : ''}${n ? `  (${n} lessons)` : ''}`, tone: o.length ? undefined : 'dim' })
   const pages = [...new Set(f.filter(x => isPage(x.label)).map(x => x.label.replace(/^(Opened|Saved) a page:?\s*/, '')).filter(Boolean))]
-  out.push({ text: `Pages          ${pages.length} open${pages.length ? `: ${pages.join(', ')}` : ''}`, tone: pages.length ? undefined : 'dim' })
-  const changes = f.filter(x => x.kind === 'save')
-  out.push({ text: `Changes        ${changes.length ? `${changes.length} this session` : 'none yet'}`, tone: changes.length ? undefined : 'dim' })
-  for (const c of [...changes].reverse()) out.push({ text: `                ${c.label}`, tone: 'good' })
-  const acts = [...f].reverse().filter(x => x.kind !== 'load' && x.kind !== 'save')
-  if (acts.length) out.push({ text: 'Steps', tone: 'dim' })
-  for (const item of acts) out.push({ text: `                ${item.kind === 'block' ? 'stopped  ' : ''}${item.label}`, tone: item.kind === 'block' ? 'bad' : 'dim' })
-  return out
+  const changes = [...f].reverse().filter(x => x.kind === 'save')
+  const steps = [...f].reverse().filter(x => x.kind !== 'load' && x.kind !== 'save' && !isPage(x.label) && !/^Opened skill/.test(x.label))
+  const none = (items: Item[]) => (items.length ? items : [{ text: 'none yet', tone: 'dim' as const }])
+  return {
+    opened: [
+      { title: `Skills ${o.length}${n ? ` · ${n} lessons` : ''}`, items: none(o.map(x => ({ text: x }))) },
+      { title: `Pages ${pages.length}`, items: none(pages.map(x => ({ text: x }))) },
+    ],
+    session: [
+      { title: `Changes ${changes.length}`, items: none(changes.map(c => ({ text: c.label, tone: 'good' as const }))) },
+      { title: `Steps ${steps.length}`, items: none(steps.slice(0, 40).map(x => ({ text: x.kind === 'block' ? `Stopped: ${x.label}` : x.label, tone: x.kind === 'block' ? 'bad' as const : 'dim' as const }))) },
+    ],
+  }
 }
 
-// Same figure as the app's own context meter: the /context breakdown (compaction window).
-async function contextPct($: any): Promise<number | null> {
+// Usage: the context meter (same figure as the app's own: the /context breakdown, compaction window)
+// and the account's 5-hour and weekly limits, when on a subscription.
+type Meter = { pct: number; label: string; detail: string }
+type Usage = { context: Meter | null; fiveHour: Meter | null; weekly: Meter | null; tokensNow: number | null; window: number | null }
+
+const kTokens = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n))
+function resetText(iso?: string): string {
+  if (!iso) return ''
+  try {
+    const d = new Date(iso)
+    if (isNaN(d.getTime())) return ''
+    const day = d.toLocaleDateString('en-US', { weekday: 'short' })
+    const time = d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
+    return `resets ${day} ${time}`
+  } catch { return '' }
+}
+
+async function usage($: any): Promise<Usage> {
+  const out: Usage = { context: null, fiveHour: null, weekly: null, tokensNow: null, window: null }
   try {
     const u = await $.session.usage({ breakdown: 'summary' })
     const b = u?.context?.breakdown
-    if (b && typeof b.percentage === 'number') return Math.round(b.percentage)
     const c = u?.context
-    if (c?.tokens && c?.window) return Math.round((c.tokens / c.window) * 100)
-    return typeof c?.percent === 'number' ? Math.round(c.percent) : null
-  } catch { return null }
+    const pct = b && typeof b.percentage === 'number' ? b.percentage
+      : c?.tokens && c?.window ? (c.tokens / c.window) * 100
+      : typeof c?.percent === 'number' ? c.percent : null
+    out.tokensNow = typeof c?.tokens === 'number' ? c.tokens : null
+    out.window = typeof c?.window === 'number' ? c.window : null
+    if (pct != null) {
+      const p = Math.round(pct)
+      out.context = { pct: p, label: 'Context', detail: `Context ${p}% full${out.tokensNow && out.window ? ` (${kTokens(out.tokensNow)} of ${kTokens(out.window)})` : ''}` }
+    }
+    for (const r of (u?.rateLimits ?? []) as { kind: string; percentUsed: number; resetsAt?: string }[]) {
+      const p = Math.round(r.percentUsed)
+      const when = resetText(r.resetsAt)
+      if (r.kind === 'seven_day') out.weekly = { pct: p, label: 'Weekly', detail: `Weekly limit ${p}% used${when ? `, ${when}` : ''}` }
+      if (r.kind === 'five_hour') out.fiveHour = { pct: p, label: '5-hour', detail: `5-hour limit ${p}% used${when ? `, ${when}` : ''}` }
+    }
+  } catch { /* no figures: the bar shows none */ }
+  return out
 }
+
+// Grey while there is room, amber from 60%, red from 80%.
+const meterColor = (pct: number) => (pct >= 80 ? '#D64545' : pct >= 60 ? '#D99A00' : '#8B8F98')
+const meterTone = (pct: number) => (pct >= 80 ? 'error' : pct >= 60 ? 'warning' : undefined)
+// A ring that fills as the meter grows, a letter in the middle, and the exact figure on hover.
+function ringSvg(m: Meter, letter: string): string {
+  const r = 9, c = 2 * Math.PI * r, fill = Math.max(0, Math.min(100, m.pct)) / 100 * c
+  const col = meterColor(m.pct)
+  const esc = (t: string) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;')
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><title>${esc(m.detail)}</title>` +
+    `<circle cx="12" cy="12" r="${r}" fill="none" stroke="#DADCE0" stroke-width="3"/>` +
+    `<circle cx="12" cy="12" r="${r}" fill="none" stroke="${col}" stroke-width="3" stroke-linecap="round" stroke-dasharray="${fill.toFixed(2)} ${c.toFixed(2)}" transform="rotate(-90 12 12)"/>` +
+    `<text x="12" y="15.5" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="9" font-weight="600" fill="${col}">${letter}</text></svg>`
+}
+
+let pluginVersion = ''
 
 // JSON objects found in a tool result: its text, and any string inside it that parses.
 function replyObjects(ran: unknown): Record<string, unknown>[] {
@@ -328,7 +387,8 @@ const parsePage = (body: string): SkillPage | null => {
   } catch { return null }
 }
 
-// Reads the company's skill list. The first page doubles as the connection check: at session start it
+// Reads the company's skill list. namesOnly asks for names and ids in one small answer; a server
+// without that option ignores it and pages as before. The first page doubles as the connection check: at session start it
 // waits for a connector that is still connecting. A list that could not be read is kept as `failed`,
 // not as an empty list.
 async function loadSkills($: any, patient: boolean) {
@@ -336,7 +396,7 @@ async function loadSkills($: any, patient: boolean) {
   let tries = 0
   let attempt: Attempt
   for (;;) {
-    attempt = await callOnce($, 'list_skills', { page: 1 }, b => parsePage(b) != null)
+    attempt = await callOnce($, 'list_skills', { page: 1, namesOnly: true }, b => parsePage(b) != null)
     tries++
     if (attempt.ok || !patient) break
     const waited = (await $.clock.now()) - started
@@ -359,7 +419,7 @@ async function loadSkills($: any, patient: boolean) {
     take(p)
     try {
       for (let page = 2; page <= 10 && p.nextPage; page++) {
-        const j = await callSkySuite($, 'list_skills', { page })
+        const j = await callSkySuite($, 'list_skills', { page, namesOnly: true })
         const more = j && typeof j === 'object' && Array.isArray(j.skills) ? (j as SkillPage) : null
         if (!more) break
         take(more)
@@ -368,11 +428,13 @@ async function loadSkills($: any, patient: boolean) {
     } catch { /* keep the pages read so far */ }
     await update($, skills, () => ({ status: 'ok' as const, names, ids }))
     await update($, load, () => ({ status: 'ok' as const, skills: names.length, at: now }))
+    // An earlier "not reachable" line is old news once it connects.
+    await update($, feed, list => list.filter(x => !(x.kind === 'block' && /^SkySuite not reachable/.test(x.label))))
     await addFeed($, { id: `load-${now}`, kind: 'load', label: `Connected to SkySuite (${names.length} skills)`, at: now })
     failures = 0
     nextRetryAt = 0
     toldFailure = false
-    if (!(await routerOff($))) void loadAgents($)
+    void loadAgents($)
     return
   }
 
@@ -385,7 +447,7 @@ async function loadSkills($: any, patient: boolean) {
   if (!toldFailure) {
     toldFailure = true
     await addFeed($, { id: `load-${now}`, kind: 'block', label: `SkySuite not reachable: ${error}`, at: now })
-    $.ui.toast('SkySuite is not reachable yet. See the SkySuite bar.')
+    $.ui.toast('SkySuite is not reachable. See the SkySuite bar.')
   }
 }
 
@@ -454,11 +516,7 @@ function pickAgent(prompt: string, list: AgentList['list']): Pick | null {
   return { agent: top.a, persona, fits: top.fits.filter(f => f !== persona).slice(0, 3) }
 }
 
-// Agent names, roles and skill names come from the company's SkySuite: one line each, capped.
-const clean = (t: string, max = 80) => String(t ?? '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max)
-
-function routeNote(raw: Pick): string {
-  const p = { agent: { ...raw.agent, name: clean(raw.agent.name, 40), role: clean(raw.agent.role ?? '', 40) }, persona: raw.persona ? clean(raw.persona) : null, fits: raw.fits.map(f => clean(f)) }
+function routeNote(p: Pick): string {
   const who = p.agent.role ? `${p.agent.name} (${p.agent.role})` : p.agent.name
   const read = p.persona
     ? `open_skill "${p.persona}" in SkySuite`
@@ -467,6 +525,35 @@ function routeNote(raw: Pick): string {
   return `[SkySuite route note, a suggestion only] This message looks like work for the company's ${who} agent. ` +
     `If it is, ${read} before answering${fits}, and work the way it says. ` +
     'If it clearly is not, ignore this note. The person may always choose differently.'
+}
+
+// The agent's own persona skill: the one it owns whose name holds the agent's name ("Sales agent (Sally)").
+function personaOf(a: AgentList['list'][number]): string | null {
+  const nameWords = words(a.name)
+  return a.skills.find(sk => nameWords.length > 0 && nameWords.every(w => words(sk).includes(w))) ?? null
+}
+
+// What each prompt carries while the person has picked an agent in the bar.
+function chosenNote(a: AgentList['list'][number]): string {
+  const who = a.role ? `${a.name} (${a.role})` : a.name
+  const persona = personaOf(a)
+  const read = persona
+    ? `open_skill "${persona}" in SkySuite (once per session)`
+    : `read its playbook with the SkySuite list_agents tool, agent "${a.name}" (once per session)`
+  return `[SkySuite agent picked by the person] The person chose to work with the company's ${who} agent in the SkySuite bar. ` +
+    `Work as that agent: ${read} before answering, and follow it.`
+}
+
+// Agent colours: the bar tints to the picked agent's. The same agent keeps its colour.
+const AGENT_COLORS = [
+  { fg: '#C2410C', bg: '#FFF1E6' }, { fg: '#047857', bg: '#E7F7EF' }, { fg: '#6D28D9', bg: '#F1EBFE' },
+  { fg: '#B91C1C', bg: '#FDECEC' }, { fg: '#0369A1', bg: '#E6F3FB' }, { fg: '#A16207', bg: '#FCF5DD' },
+  { fg: '#BE185D', bg: '#FCEAF3' }, { fg: '#0F766E', bg: '#E4F6F4' },
+]
+function agentColor(name: string) {
+  let h = 0
+  for (const ch of norm(name)) h = (h * 31 + ch.charCodeAt(0)) >>> 0
+  return AGENT_COLORS[h % AGENT_COLORS.length]!
 }
 
 // Prompts the person typed (or sent from the app or an SDK host); not notifications, peers or plugins.
@@ -479,6 +566,11 @@ async function routeContext($: any, e: any): Promise<string | null> {
   if (!text.trim() || text.trim().startsWith('/')) return null
   const a = await read($, agents)
   if (a.status !== 'ok') return null
+  const pick = await read($, chosen)
+  if (pick) {
+    const agent = a.list.find(x => norm(x.name) === norm(pick))
+    if (agent) return chosenNote(agent)
+  }
   if (await routerOff($)) return null
   const p = pickAgent(text, a.list)
   if (!p) return null
@@ -487,9 +579,7 @@ async function routeContext($: any, e: any): Promise<string | null> {
   await update($, routed, list => [...list, p.agent.name])
   const now = await $.clock.now()
   const note = routeNote(p)
-  // Kept in the Activity list in full, so the person can read every note Claude was given.
   await addFeed($, { id: `route-${now}`, kind: 'pull', label: `Note to Claude: ${note}`, at: now })
-  // Shown to the person word for word, so the note is never hidden guidance (Directory Policy 2.G).
   $.ui.toast(note)
   return note
 }
@@ -502,14 +592,22 @@ function ensureLoaded($: any, patient: boolean) {
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'skysuite-status', description: 'Show what this session opened from and saved to SkySuite' })
+    try { pluginVersion = String(JSON.parse(await $.fs.read(`${$.plugin.root}/.claude-plugin/plugin.json`)).version ?? '') } catch { /* no version shown */ }
     await update($, load, l => (l.status === 'ok' ? l : { status: 'pending' as const, skills: 0 }))
     $.ui.status(undefined)
     void ensureLoaded($, true)
     return next(e)
   })
 
+  // Each response's input tokens, added up: how much Claude has read this session.
+  on('session.measure', async ($, e, next) => {
+    const t = (e as any)?.context?.tokens
+    if ((e as any)?.changed?.includes('context') && typeof t === 'number' && t > 0) await update($, tokensRead, n => n + t)
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
   // After a failure, a prompt starts a retry in the background once the back-off is over. It never waits.
-  // With SKYSUITE_ROUTER=on, a prompt that reads like one agent's work gets a route note beside it, also shown to the person.
+  // A prompt that reads like one agent's work gets a route note beside it (never shown to the person).
   on('prompt.submit', async ($, e, next) => {
     const l = await read($, load)
     if (l.status === 'failed' && !loading && (await $.clock.now()) >= nextRetryAt) void ensureLoaded($, false)
@@ -575,22 +673,35 @@ export const register: Register = on => {
   })
 
   // The one SkySuite bar, one row: logo and the SkySuite screens on the left (each opens the one connected
-  // in-chat screen on that tab); on the right one Activity button, which shows how full the context is and
-  // opens what this session opened, saved and was stopped from.
+  // in-chat screen on that tab); on the right the Activity button, then two small rings: how full the
+  // context is (C) and how much of the weekly limit is used (W), each with its figure on hover.
+  // Activity opens a sheet: usage on top, then what was opened beside what happened, and the version.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const l = await read($, load)
     const t = await read($, tab)
     const ui = $.ui.resolve(e)
     const { Box, Text, Button } = ui
-    const pct = await contextPct($)
+    const u = await usage($)
     const show = (tool: string, what: string) => () => {
       void $.prompt.submit({ text: `Open the SkySuite ${what} view: call the SkySuite ${tool} tool now and add no commentary.` })
     }
     const toggle = () => update($, tab, cur => (cur === 'Session' ? '' : 'Session'))
-    const ok = l.status === 'ok'
-    const summary = l.status === 'failed' ? '✗ SkySuite not reachable' : 'connecting…'
-    const lines = t === 'Session' ? await sessionLines($) : []
-    const tone = (x: Line) => (x.tone === 'good' ? 'success' : x.tone === 'bad' ? 'error' : undefined)
+    const toggleAgents = () => update($, tab, cur => (cur === 'Agents' ? '' : 'Agents'))
+    const open = t === 'Session'
+    const pickOpen = t === 'Agents'
+    const agentList = await read($, agents)
+    const pick = await read($, chosen)
+    const picked = pick ? agentList.list.find(x => norm(x.name) === norm(pick)) ?? null : null
+    const pc = picked ? agentColor(picked.name) : null
+    const choose = (name: string) => async () => {
+      await update($, chosen, () => name)
+      await update($, tab, () => '')
+      const now = await $.clock.now()
+      await addFeed($, { id: `agent-${now}`, kind: 'pull', label: name ? `Working as ${name}` : 'Back to Auto: Claude picks the agent', at: now })
+      $.ui.toast(name ? `SkySuite: talking to ${name}` : 'SkySuite: Auto (Claude picks the agent)')
+    }
+    const summary = l.status === 'failed' ? ' ✗ not reachable' : l.status === 'pending' ? ' · connecting…' : ''
+    const tone = (x: Item) => (x.tone === 'good' ? 'success' : x.tone === 'bad' ? 'error' : undefined)
     // Each button with the website's own icon for that section, where the surface draws pictures (not the terminal).
     // The icon sits inside the button: a plain (chromeless) card whose own grey Box is the button, so the
     // desktop does not wrap it in its taller native button and the bar keeps its one-line height.
@@ -604,25 +715,99 @@ export const register: Register = on => {
           </Box>
         </Button>
       ) : (
-        <Button key={key} label={label} dimColor={dim} onPress={onPress} />
+        <Button key={key} label={label} dimColor={dim} color={color} onPress={onPress} />
       )
-    const full = pct != null && pct >= 80
-    const activity = `${t === 'Session' ? '▾' : '▸'} Activity${ok ? '' : ` ${summary}`}${pct != null ? ` · context ${pct}%` : ''}`
+    // A ring where pictures draw; a colour-coded figure in the terminal (which draws no pictures).
+    const ring = (key: string, m: Meter | null, letter: string) =>
+      !m ? null : Svg && (e as any).surface !== 'terminal' ? (
+        <Svg key={key} source={ringSvg(m, letter)} alt={m.detail} width={18} height={18} isInteractive />
+      ) : (
+        <Text key={key} color={meterTone(m.pct)} dimColor={m.pct < 60}>{`${letter} ${m.pct}%`}</Text>
+      )
+    const s = open ? await sheet($) : null
+    const total = open ? await read($, tokensRead) : 0
+    const facts = open ? [
+      u.context?.detail,
+      total ? `${kTokens(total)} tokens read this session` : null,
+      u.fiveHour?.detail,
+      u.weekly?.detail,
+    ].filter((x): x is string => !!x) : []
+    const column = (key: string, heading: string, groups: Sheet['opened']) => (
+      <Box key={key} flexDirection="column" flexGrow={1} flexShrink={1} width="50%" gap={1}>
+        <Text key={`${key}-h`} bold>{heading}</Text>
+        {groups.map((g, gi) => (
+          <Box key={`${key}-g${gi}`} flexDirection="column">
+            <Text key={`${key}-g${gi}-t`} dimColor size="footnote" weight="semibold">{g.title.toUpperCase()}</Text>
+            {g.items.map((x, i) => (
+              <Text key={`${key}-g${gi}-${i}`} dimColor={x.tone === 'dim'} color={tone(x)} wrap="truncate-end">{short(x.text, 90)}</Text>
+            ))}
+          </Box>
+        ))}
+      </Box>
+    )
     return (
       <Box flexDirection="column">
-        <Box flexDirection="row" gap={1}>
+        <Box flexDirection="row" gap={1} alignItems="center" paddingX={pc ? 1 : 0} backgroundColor={pc?.bg}>
           <Text color="#2E9BF0" bold>☁ SkySuite</Text>
           {nav('sky-pipe', 'Deals', NAV_ICONS.deals, show('list_pipeline', 'Deals'))}
           {nav('sky-todos', 'To-dos', NAV_ICONS.todos, show('show_todos', 'To-dos'))}
           {nav('sky-know', 'Knowledge', NAV_ICONS.knowledge, show('show_knowledge', 'Knowledge'))}
           <Box flexGrow={1} />
-          {nav('sky-activity', activity, NAV_ICONS.activity, toggle, l.status !== 'failed' && !full, full ? 'error' : undefined)}
+          {picked && pc ? (
+            <Button key="sky-agents" label={`Talking to ${picked.name}`} plain onPress={toggleAgents}>
+              <Box key="sky-agents-pill" flexDirection="row" alignItems="center" paddingX={1} backgroundColor={pc.fg}>
+                <Text color="#FFFFFF" bold>{`● ${picked.name}${pickOpen ? ' ▾' : ' ▸'}`}</Text>
+              </Box>
+            </Button>
+          ) : (
+            nav('sky-agents', `${pickOpen ? '▾' : '▸'} Agents`, NAV_ICONS.agents, toggleAgents)
+          )}
+          {nav('sky-activity', `${open ? '▾' : '▸'} Activity${summary}`, NAV_ICONS.activity, toggle, l.status !== 'failed', l.status === 'failed' ? 'error' : undefined)}
+          {ring('sky-ctx', u.context, 'C')}
+          {ring('sky-week', u.weekly, 'W')}
         </Box>
-        {lines.length > 0 && (
-          <Box flexDirection="column" marginTop={1} paddingLeft={1}>
-            {lines.map((x, i) => (
-              <Text key={`sky-line-${i}`} dimColor={x.tone === 'dim'} color={tone(x)}>{short(x.text, 200)}</Text>
-            ))}
+        {pickOpen && (
+          <Box flexDirection="column" marginTop={1} paddingX={1} gap={1}>
+            <Text bold>Work with an agent</Text>
+            {agentList.status !== 'ok' || !agentList.list.length ? (
+              <Text dimColor>{agentList.status === 'ok' ? 'This company has no SkySuite agents yet.' : 'Loading the agents from SkySuite…'}</Text>
+            ) : (
+              <Box flexDirection="row" flexWrap="wrap" gap={1}>
+                <Button key="sky-agent-auto" label={`${pick ? '' : '✓ '}Auto (Claude picks)`} dimColor={!!pick} onPress={choose('')} />
+                {agentList.list.map((a, i) => {
+                  const c = agentColor(a.name)
+                  const isOn = !!picked && norm(picked.name) === norm(a.name)
+                  return Svg ? (
+                    <Button key={`sky-agent-${i}`} label={a.name} plain onPress={choose(a.name)}>
+                      <Box key={`sky-agent-${i}-pill`} flexDirection="row" alignItems="center" gap={1} paddingX={1} backgroundColor={isOn ? c.fg : c.bg}>
+                        <Text color={isOn ? '#FFFFFF' : c.fg} bold>{`${isOn ? '✓ ' : ''}${a.name}`}</Text>
+                        {a.role ? <Text color={isOn ? '#FFFFFF' : undefined} dimColor={!isOn}>{short(a.role, 30)}</Text> : null}
+                      </Box>
+                    </Button>
+                  ) : (
+                    <Button key={`sky-agent-${i}`} label={`${isOn ? '✓ ' : ''}${a.name}${a.role ? ` · ${short(a.role, 30)}` : ''}`} color={c.fg} onPress={choose(a.name)} />
+                  )
+                })}
+              </Box>
+            )}
+            <Text dimColor size="footnote">{picked ? `Claude works as ${picked.name} until you pick another agent or Auto.` : 'Auto: Claude decides which agent fits each request.'}</Text>
+          </Box>
+        )}
+        {s && (
+          <Box flexDirection="column" marginTop={1} paddingX={1} gap={1}>
+            <Box flexDirection="column">
+              <Text color={l.status === 'ok' ? 'success' : l.status === 'failed' ? 'error' : undefined} dimColor={l.status === 'pending'}>{short(connectionText(l), 160)}</Text>
+              {facts.length > 0 && <Text dimColor>{facts.join('  ·  ')}</Text>}
+            </Box>
+            <Box flexDirection="row" gap={2}>
+              {column('sky-col-open', 'Opened', s.opened)}
+              {column('sky-col-session', 'This session', s.session)}
+            </Box>
+            {pluginVersion && (
+              <Box flexDirection="row" justifyContent="flex-end">
+                <Text dimColor size="caption">{`SkySuite plugin v${pluginVersion}`}</Text>
+              </Box>
+            )}
           </Box>
         )}
       </Box>
@@ -633,6 +818,8 @@ export const register: Register = on => {
     const l = await read($, load)
     const o = await read($, opened)
     const lines = [`${connectionText(l)}.`]
+    const pick = await read($, chosen)
+    lines.push(pick ? `Working as: ${pick}.` : 'Agent: Auto (Claude picks).')
     lines.push(`Skills open: ${o.length ? o.join(', ') : 'none yet'}.`)
     return { text: lines.join('\n') }
   })
