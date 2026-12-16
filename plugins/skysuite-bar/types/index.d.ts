@@ -49,8 +49,6 @@ declare module 'claude-code' {
       chosen: Shaped<string>
       /** What loaded into Claude's context this session, SkySuite's and Claude's own. */
       loaded: Shaped<LoadedItem[]>
-      /** Which Activity sheet groups the person opened ('start', 'agent:Name', 'changes', 'steps'). */
-      expanded: Shaped<string[]>
     }
   }
 }
