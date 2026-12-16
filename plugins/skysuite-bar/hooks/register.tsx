@@ -47,7 +47,6 @@ const chosen = atom({ plugin: 'skysuite-bar', key: 'chosen' } as const, '', { sh
 const tokensRead = atom({ plugin: 'skysuite-bar', key: 'tokensRead' } as const, 0, { shape: 'tokensRead-1' })
 // What loaded into Claude's context this session (display only: never fed back into the chat).
 const loaded = atom({ plugin: 'skysuite-bar', key: 'loaded' } as const, [] as LoadedItem[], { shape: 'loaded-1' })
-const expanded = atom({ plugin: 'skysuite-bar', key: 'expanded' } as const, [] as string[], { shape: 'expanded-1' })
 
 // The bar's icons: the SkySuite website's own (lucide) for Knowledge (Orbit), Deals (Briefcase) and To-dos
 // (ListTodo); Activity (what this session opened, saved and was stopped from, plus how full the context is)
@@ -253,6 +252,7 @@ function startItems(b: any): Shown[] {
   for (const f of (Array.isArray(b.memoryFiles) ? b.memoryFiles : [])) add('claude', 'instructions', `${baseName(f?.path)}${f?.type ? ` (${f.type})` : ''}`, Number(f?.tokens ?? 0))
   const servers = new Map<string, { n: number; tokens: number }>()
   for (const t of (Array.isArray(b.mcpTools) ? b.mcpTools : [])) {
+    if (t?.isLoaded === false) continue // a deferred tool: its schema is not in the window
     const k = String(t?.serverName ?? '')
     const cur = servers.get(k) ?? { n: 0, tokens: 0 }
     servers.set(k, { n: cur.n + 1, tokens: cur.tokens + Number(t?.tokens ?? 0) })
@@ -832,9 +832,9 @@ export const register: Register = on => {
     const show = (tool: string, what: string) => () => {
       void $.prompt.submit({ text: `Open the SkySuite ${what} view: call the SkySuite ${tool} tool now and add no commentary.` })
     }
-    const toggle = () => update($, tab, cur => (cur === 'Session' ? '' : 'Session'))
+    const toggle = () => update($, tab, cur => (cur.startsWith('Session') ? '' : 'Session'))
     const toggleAgents = () => update($, tab, cur => (cur === 'Agents' ? '' : 'Agents'))
-    const open = t === 'Session'
+    const open = t.startsWith('Session')
     const pickOpen = t === 'Agents'
     const agentList = await read($, agents)
     const pick = await read($, chosen)
@@ -872,9 +872,16 @@ export const register: Register = on => {
         <Text key={key} color={meterTone(m.pct)} dimColor={m.pct < 60}>{`${letter} ${m.pct}%`}</Text>
       )
     const s = open ? await sheet($, u.breakdown, u.tokensNow) : null
-    const ex = open ? await read($, expanded) : []
-    const isEx = (k: string) => ex.includes(k)
-    const flip = (k: string) => () => update($, expanded, cur => (cur.includes(k) ? cur.filter(x => x !== k) : [...cur, k]))
+    // Which groups are open rides in the same tab value as the sheet itself ("Session|start,agent:otto"),
+    // so a press redraws the sheet at once.
+    const ex = open ? (t.split('|')[1] ?? '').split(',').filter(Boolean) : []
+    const isEx = (k: string) => ex.includes(k.replace(/[|,]/g, ' '))
+    const flip = (key: string) => () => update($, tab, cur => {
+      const k = key.replace(/[|,]/g, ' ')
+      const list = (cur.split('|')[1] ?? '').split(',').filter(Boolean)
+      const keys = list.includes(k) ? list.filter(x => x !== k) : [...list, k]
+      return keys.length ? `Session|${keys.join(",")}` : "Session"
+    })
     const keyOf = (k: string) => `sky-x-${k.replace(/[^a-z0-9]+/gi, '-') || 'auto'}`
     const total = open ? await read($, tokensRead) : 0
     const facts = open ? [
@@ -910,7 +917,7 @@ export const register: Register = on => {
           {link(keyOf(k), [
             <Text key={`${keyOf(k)}-a`} dimColor>{shut ? '▸' : '▾'}</Text>,
             <Text key={`${keyOf(k)}-n`} bold color={g.color}>{`${g.color ? '● ' : ''}${g.name}`}</Text>,
-            sum ? <Text key={`${keyOf(k)}-m`} dimColor>{sum}</Text> : null,
+            sum ? <Text key={`${keyOf(k)}-m`} dimColor wrap="truncate-end">{sum}</Text> : null,
           ], label, flip(k))}
           {!shut && g.items.map((x, i) => loadRow(`${keyOf(k)}-${i}`, x))}
         </Box>
@@ -987,20 +994,19 @@ export const register: Register = on => {
               {facts.length > 0 && <Text dimColor>{facts.join('  ·  ')}</Text>}
             </Box>
             <Box flexDirection="row" gap="xl">
-              <Box key="sky-col-loaded" flexDirection="column" flexShrink={1}>
+              <Box key="sky-col-loaded" flexDirection="column" width="55%" flexShrink={0}>
                 <Text key="sky-col-loaded-h" bold>Loaded into this chat</Text>
                 {s.split ? (
                   <Box key="sky-split" flexDirection="row" gap={1}>
                     <Text key="sky-split-s" color={SRC.sky.color}>{`☁ SkySuite ~${kTokens(s.split.sky)}`}</Text>
                     <Text key="sky-split-c" color={SRC.claude.color}>{`✳ Claude ~${kTokens(s.split.claude)}`}</Text>
-                    {s.split.shared ? <Text key="sky-split-x" dimColor size="footnote">{`· ~${kTokens(s.split.shared)} connector instructions, shared`}</Text> : null}
                   </Box>
                 ) : null}
                 {s.start ? loadGroup(s.start) : null}
                 {s.agents.map(loadGroup)}
                 {!s.start && !s.agents.length ? <Text key="sky-loaded-0" dimColor>Nothing loaded yet</Text> : null}
               </Box>
-              <Box key="sky-col-done" flexDirection="column" flexShrink={1}>
+              <Box key="sky-col-done" flexDirection="column" width="40%" flexShrink={0}>
                 <Text key="sky-col-done-h" bold>What Claude did</Text>
                 {doneList('changes', 'Changes', s.changes)}
                 {doneList('steps', 'Steps', s.steps)}

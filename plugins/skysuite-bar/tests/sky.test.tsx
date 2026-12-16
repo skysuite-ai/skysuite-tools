@@ -450,7 +450,7 @@ test('Activity: what loaded, SkySuite vs Claude, per agent, collapsed until open
     totalTokens: 40000, percentage: 20,
     categories: [{ id: 'system_prompt', tokens: 8000 }, { id: 'mcp_instructions', tokens: 3000 }, { id: 'messages', tokens: 20000 }],
     memoryFiles: [{ path: '/repo/CLAUDE.md', type: 'Project', tokens: 1200 }],
-    mcpTools: [{ name: 'mcp__SkySuite__open_skill', serverName: 'SkySuite', tokens: 4000 }, { name: 'mcp__slack__read', serverName: 'slack', tokens: 2000 }],
+    mcpTools: [{ name: 'mcp__SkySuite__open_skill', serverName: 'SkySuite', tokens: 4000 }, { name: 'mcp__slack__read', serverName: 'slack', tokens: 2000 }, { name: 'mcp__slack__post', serverName: 'slack', tokens: 90000, isLoaded: false }],
   }
   const { clock } = world(on, { skills: ['Email Rules'], agents: [{ name: 'Otto', role: 'Underwriting' }, { name: 'Sally', role: 'Sales' }], breakdown })
   await start($, clock)
@@ -473,7 +473,10 @@ test('Activity: what loaded, SkySuite vs Claude, per agent, collapsed until open
   expect(t).not.toContain('plan.md')
   expect(t.some(x => /^☁ SkySuite ~/.test(x))).toBe(true)
   expect(t.some(x => /^✳ Claude ~/.test(x))).toBe(true)
-  expect(t.some(x => /connector instructions, shared/.test(x))).toBe(true)
+  expect(t.some(x => /connector instructions, shared/.test(x))).toBe(false)
+  // At start: 8k + 1.2k + 4k + 2k + 3k; the deferred tool's 90k is not in the window, so not counted.
+  expect(t.some(x => /~18k$/.test(x))).toBe(true)
+  expect(t.some(x => /~108k/.test(x))).toBe(false)
   // Opened: each item with its source.
   await ui.press({ key: 'sky-x-start' })
   await ui.press({ key: 'sky-x-agent-' })
