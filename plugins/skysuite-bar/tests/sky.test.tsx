@@ -52,7 +52,7 @@ function world(on: any, w: World) {
     return { value: { content: [{ type: 'text', text: '{}' }] } }
   })
   // Most tests run with both opt-in switches on; the default (both off) has its own tests.
-  mock.env(on, { SKYSUITE_GATES: 'on', SKYSUITE_ROUTER: 'on', ...(w.env ?? {}) })
+  mock.env(on, { SKYSUITE_ROUTER: 'on', ...(w.env ?? {}) })
   on('session.info', () => ({ value: { transcriptPath: '' } }))
   on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200000, tokens: 50000, percent: 25 }, rateLimits: [] } }))
   on('command.register', () => ({ value: { command: 'skysuite-status' } }))
@@ -111,19 +111,16 @@ test('puts nothing in the prompt and never reads memory or the guide', async ($,
   expect(toasts(calls)).toBe(0)
 })
 
-test('gates depend only on the skill being opened this session', async ($, on) => {
+// No gates: a company rule points Claude to the rules skills; the bar blocks nothing.
+test('never blocks a send, draft, meeting or setup change', async ($, on) => {
   const { clock } = world(on, { skills: ALL_RULES })
-  await start($, clock)
-  expect(denied(await draft($))).toBe(true)
-  expect(denied(await meeting($))).toBe(true)
-  expect(denied(await adminEdit($))).toBe(true)
-  await openSkill($, 'Email Rules')
-  await openSkill($, 'Calendar Rules')
-  await openSkill($, 'Standing Rules')
+  await start($, clock, 10_000)
   expect(denied(await draft($))).toBe(false)
   expect(denied(await meeting($))).toBe(false)
   expect(denied(await adminEdit($))).toBe(false)
-  expect(await status($)).toContain('"Email Rules" (open)')
+  for (const tool of ['mcp__Slack__slack_send_message', 'mcp__teams__send_chat_message', 'mcp__linkedin__create_post', 'mcp__calendar__cancel_event']) {
+    expect([tool, denied(await $.tool.call({ tool, text: 'x' } as any))]).toEqual([tool, false])
+  }
 })
 
 test('waits for a connector that is still connecting: no false failure', async ($, on) => {
@@ -198,105 +195,29 @@ test('shows the first real error when the host serves no server list', async ($,
   expect(s.includes('no such server')).toBe(false)
 })
 
-// By design: no local backup copies. Unreachable blocks every gated action, meetings included
-// (a calendar invite emails its attendees).
-test('SkySuite unreachable: sends, drafts, meetings and setup changes all blocked', async ($, on) => {
-  const { calls, clock } = world(on, { skills: 'error' })
-  await start($, clock, 10_000)
-  const r = await draft($)
-  expect(denied(r)).toBe(true)
-  expect(String((r as any).deny)).toContain('not reachable')
-  expect(String((r as any).deny)).toContain('Email Rules')
-  expect(denied(await $.tool.call({ tool: 'mcp__Slack__slack_send_message', text: 'x' } as any))).toBe(true)
-  expect(denied(await adminEdit($))).toBe(true)
-  const m = await meeting($)
-  expect(denied(m)).toBe(true)
-  expect(String((m as any).deny)).toContain('Calendar Rules')
-  for (const tool of ['mcp__calendar__update_event', 'mcp__calendar__cancel_event', 'mcp__Microsoft_365__outlook_create_event', 'mcp__Microsoft_365__outlook_update_event', 'mcp__Microsoft_365__outlook_delete_event']) {
-    expect([tool, denied(await $.tool.call({ tool, title: 't' } as any))]).toEqual([tool, true])
-  }
-  expect(denied(await $.tool.call({ tool: 'mcp__calendar__list_events' } as any))).toBe(false)
-  expect(toasts(calls)).toBe(1)
-  expect(await status($)).toContain('blocked until it connects')
-})
-
-test('SkySuite unreachable after the skill was opened: the gate stays released', async ($, on) => {
+test('SkySuite unreachable: still never blocks', async ($, on) => {
   const { clock } = world(on, { skills: 'error' })
   await start($, clock, 10_000)
-  await openSkill($, 'Email Rules')
   expect(denied(await draft($))).toBe(false)
-})
-
-test('gate releases whatever the spacing or case of the opened name', async ($, on) => {
-  const { clock } = world(on, { skills: ['Email Rules'] })
-  await start($, clock)
-  expect(denied(await draft($))).toBe(true)
-  await openSkill($, '  email   RULES ')
-  expect(denied(await draft($))).toBe(false)
-})
-
-test('gate releases when the company skill name itself has extra spaces', async ($, on) => {
-  const { clock } = world(on, { skills: ['Email Rules ', 'Calendar  Rules'] })
-  await start($, clock)
-  await openSkill($, 'Email Rules')
-  expect(denied(await draft($))).toBe(false)
-  expect(denied(await meeting($))).toBe(true)
-  await openSkill($, 'calendar rules')
   expect(denied(await meeting($))).toBe(false)
+  expect(denied(await adminEdit($))).toBe(false)
+  for (const tool of ['mcp__Slack__slack_send_message', 'mcp__teams__send_chat_message', 'mcp__linkedin__create_post', 'mcp__calendar__cancel_event']) {
+    expect([tool, denied(await $.tool.call({ tool, text: 'x' } as any))]).toEqual([tool, false])
+  }
 })
 
-test('opening the skill by its id releases the gate', async ($, on) => {
+test('opening a skill by its id shows its name as open', async ($, on) => {
   const { clock } = world(on, { skills: ['Email Rules'] })
   await start($, clock)
   await openSkill($, 'id-Email Rules')
-  expect(denied(await draft($))).toBe(false)
+  expect(await status($)).toContain('Skills open: Email Rules')
 })
 
 test('the open_skill reply names the skill opened', async ($, on) => {
   const { clock } = world(on, { skills: ['Email Rules'], openReply: JSON.stringify({ name: 'Email Rules', instructions: 'x', lessons: [] }) })
   await start($, clock)
   await openSkill($, 'some-other-id')
-  expect(denied(await draft($))).toBe(false)
-})
-
-test('company without the skill: no gate', async ($, on) => {
-  const { clock } = world(on, { skills: ['Browser Rules', 'Underwriting'] })
-  await start($, clock)
-  expect(denied(await draft($))).toBe(false)
-  expect(denied(await meeting($))).toBe(false)
-})
-
-test('a guide or playbook skill does not gate', async ($, on) => {
-  const { clock } = world(on, { skills: ['Meeting Prep Guide', 'Client Setup Guide', 'Email Playbook'] })
-  await start($, clock)
-  expect(denied(await meeting($))).toBe(false)
-  expect(denied(await adminEdit($))).toBe(false)
-  expect(denied(await draft($))).toBe(false)
-})
-
-test('a company skill ending in Rules or Policy still gates its job', async ($, on) => {
-  const { clock } = world(on, { skills: ['Meeting Policy', 'Client Setup Rules'] })
-  await start($, clock)
-  expect(String(((await meeting($)) as any).deny)).toContain('Meeting Policy')
-  expect(String(((await adminEdit($)) as any).deny)).toContain('Client Setup Rules')
-})
-
-test('Teams and Slack sends and draft updates wait for the email skill', async ($, on) => {
-  const { clock } = world(on, { skills: ['Email Rules'] })
-  await start($, clock)
-  const gated = [
-    'mcp__teams__send_chat_message', 'mcp__teams__post_channel_message',
-    'mcp__Microsoft_365__teams_send_chat_message', 'mcp__Microsoft_365__teams_send_channel_message', 'mcp__Microsoft_365__teams_reply_channel_message',
-    'mcp__Slack__slack_send_message', 'mcp__claude_ai_Slack__slack_send_message', 'mcp__Slack__slack_schedule_message',
-    'mcp__outlook__update_draft', 'mcp__Microsoft_365__outlook_update_draft',
-  ]
-  for (const tool of gated) expect([tool, denied(await $.tool.call({ tool, text: 'x' } as any))]).toEqual([tool, true])
-  for (const tool of ['mcp__Slack__slack_send_message_draft', 'mcp__teams__read_chat']) {
-    expect([tool, denied(await $.tool.call({ tool, text: 'x' } as any))]).toEqual([tool, false])
-  }
-  expect(denied(await $.tool.call({ tool: 'Bash', command: 'ls' }))).toBe(false)
-  await openSkill($, 'Email Rules')
-  expect(denied(await $.tool.call({ tool: 'mcp__teams__send_chat_message', text: 'x' } as any))).toBe(false)
+  expect(await status($)).toContain('Skills open: Email Rules')
 })
 
 test('bar and tags render', async ($, on) => {
@@ -358,24 +279,14 @@ test('opened pages show their title, not their id', async ($, on) => {
 
 // ---- Off switch and route note ----------------------------------------------------------------
 
-test('SKYSUITE_GATES=off lets gated actions through and says so', async ($, on) => {
-  const { clock } = world(on, { skills: ALL_RULES, env: { SKYSUITE_GATES: 'off' } })
-  await start($, clock)
-  expect(denied(await draft($))).toBe(false)
-  expect(denied(await meeting($))).toBe(false)
-  expect(denied(await $.tool.call({ tool: 'mcp__linkedin__create_post', text: 'x' } as any))).toBe(false)
-  expect(await status($)).toContain('Rule checks are off')
-})
-
 test('by default (no switches set) other connectors are never blocked and no note is added', async ($, on) => {
-  const { clock, contexts } = world(on, { skills: ALL_RULES, agents: AGENTS, env: { SKYSUITE_GATES: '', SKYSUITE_ROUTER: '' } })
+  const { clock, contexts } = world(on, { skills: ALL_RULES, agents: AGENTS, env: { SKYSUITE_ROUTER: '' } })
   await start($, clock)
   expect(denied(await draft($))).toBe(false)
   expect(denied(await meeting($))).toBe(false)
   expect(denied(await $.tool.call({ tool: 'mcp__linkedin__create_post', text: 'x' } as any))).toBe(false)
   await submit($, clock, 'chase the vendor payments and the invoice approvals for March')
   expect(note(contexts)).toBe('')
-  expect(await status($)).toContain('Rule checks are off')
 })
 
 test('a route note is always shown to the person word for word', async ($, on) => {
@@ -385,17 +296,6 @@ test('a route note is always shown to the person word for word', async ($, on) =
   const n = note(contexts)
   expect(n).toContain('Otto (Accounting)')
   expect(calls.some((c: string) => c.startsWith('toast:') && c.includes('Otto (Accounting)'))).toBe(true)
-})
-
-test('LinkedIn sends, posts and comments wait for the email skill', async ($, on) => {
-  const { clock } = world(on, { skills: ['Email Rules'] })
-  await start($, clock)
-  for (const tool of ['mcp__linkedin__send_message', 'mcp__linkedin__send_inmail', 'mcp__linkedin__send_invitation', 'mcp__linkedin__create_post', 'mcp__linkedin__comment_on_post', 'mcp__linkedin__start_chat']) {
-    expect([tool, denied(await $.tool.call({ tool, text: 'x' } as any))]).toEqual([tool, true])
-  }
-  expect(denied(await $.tool.call({ tool: 'mcp__linkedin__get_profile' } as any))).toBe(false)
-  await openSkill($, 'Email Rules')
-  expect(denied(await $.tool.call({ tool: 'mcp__linkedin__create_post', text: 'x' } as any))).toBe(false)
 })
 
 // A made-up company: the route note follows whatever agents the company set up, nothing built in.
@@ -467,8 +367,6 @@ test('works with the connector this plugin installs', async ($, on) => {
   await start($, clock)
   expect(calls).toContain('plugin:skysuite:skysuite/list_skills')
   expect(await status($)).toContain('SkySuite connected: 3 skills')
-  expect(denied(await draft($))).toBe(true)
   await $.tool.call({ tool: 'mcp__plugin_skysuite_skysuite__open_skill', name: 'Email Rules' } as any)
-  expect(denied(await draft($))).toBe(false)
-  expect(await status($)).toContain('"Email Rules" (open)')
+  expect(await status($)).toContain('Skills open: Email Rules')
 })

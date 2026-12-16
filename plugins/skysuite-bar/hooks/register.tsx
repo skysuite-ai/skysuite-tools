@@ -3,23 +3,20 @@ import type { Register } from 'claude-code'
 
 import type { AgentList, FeedItem, LoadState, SkillList } from '../types'
 
-// SkySuite in Claude, made visible and strict.
+// SkySuite in Claude, made visible.
 // 1. SkySuite itself sends the company rules and newest notes when the connector connects (its MCP
-//    instructions), so this plugin never repeats them in the prompt. It only reads the skill list,
-//    to know which rules skill each gate waits on and to show the bar.
+//    instructions), so this plugin never repeats them in the prompt. A company rule says which rules
+//    skill to open before an email, a meeting or a client setup change, so the plugin blocks nothing.
+//    It reads the skill list only to show the bar.
 // 2. While working: a grey tag under each SkySuite action, a pop-up on saves.
-// 3. Gates: an email, a meeting or a client setup change waits until the company's own rules skill for
-//    it is opened this session. If SkySuite cannot be reached, all of them stay blocked (sends, drafts,
-//    meeting creates, changes and cancels, client setup changes): there are no local backup copies of
-//    the rules, and a calendar invite emails its attendees.
-// 4. Route note: a prompt that reads like the work of one of the company's own SkySuite agents (from
+// 3. Route note: a prompt that reads like the work of one of the company's own SkySuite agents (from
 //    list_agents: each agent's name, role and the skills it owns) gets a short note suggesting that agent's
 //    playbook. A suggestion only, once per agent per session, and silent when no agent clearly fits.
 // The bar above the prompt holds everything.
 //
-// Opt-in switches (environment variables). Both are OFF unless the person turns them on, because the
-// Anthropic Software Directory Policy (2.E) bars interfering with other software's tools unless the user
-// asked for it: SKYSUITE_GATES=on turns on the rule checks, SKYSUITE_ROUTER=on turns on the route note
+// Opt-in switch (environment variable), OFF unless the person turns it on, because the Anthropic
+// Software Directory Policy (2.E) bars interfering with other software's tools unless the user asked
+// for it: SKYSUITE_ROUTER=on turns on the route note
 // (which is also shown to the person as a pop-up each time, so nothing is added to Claude's context unseen).
 
 // Loading. At session start the connector is often still connecting, so the first load waits for it
@@ -29,8 +26,6 @@ const START_BACKOFF_MS = [1000, 2000, 4000, 8000, 15_000, 30_000]
 const REAL_ERROR_TRIES = 3
 // Each connector call gets a short timeout, so a hung connector cannot stall anything.
 const CALL_TIMEOUT_MS = 10_000
-// How long a gated action waits for a skill list load in progress before deciding without it.
-const GATE_WAIT_MS = 4000
 // After a failed load, the next prompts retry no sooner than this (one step per failure in a row).
 const RETRY_AFTER_MS = [15_000, 30_000, 60_000, 120_000, 300_000]
 
@@ -56,9 +51,6 @@ const navIcon = (paths: string) =>
   `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#8B8F98" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${paths}</svg>`
 
 const ON = /^(on|1|true|yes)$/i
-async function gatesOff($: any): Promise<boolean> {
-  try { return !ON.test(String((await $.env.get('SKYSUITE_GATES')) ?? '').trim()) } catch { return true }
-}
 async function routerOff($: any): Promise<boolean> {
   try { return !ON.test(String((await $.env.get('SKYSUITE_ROUTER')) ?? '').trim()) } catch { return true }
 }
@@ -108,42 +100,6 @@ const SAVES: Record<string, string> = {
 
 // Skill names are compared with spacing and case ignored, the same way on both sides.
 const norm = (s: unknown) => String(s ?? '').replace(/\s+/g, ' ').trim().toLowerCase()
-
-// Which skill must be open before an action. A gate uses the company's skill with the default name
-// ("Email Rules", "Calendar Rules", "Standing Rules"), or else one whose name fits the job and ends in
-// "Rules" or "Policy" (for example "Meeting Policy"). A company with no such skill gets no block for that job.
-// When the skill list could not be read (SkySuite unreachable), every gated action blocks unless the
-// default-named skill was opened earlier this session.
-type Gate = { name: string; fallback: string; match: RegExp; test: RegExp }
-const RULE_END = /\b(rules|policy)$/
-const GATES: Gate[] = [
-  {
-    name: 'an email or message',
-    fallback: 'Email Rules',
-    match: /\b(e-?mails?|messages?|messaging|outreach)\b/,
-    test: /^mcp__(outlook__(create_draft|create_reply_draft|create_reply_all_draft|update_draft|forward_\w+|send_\w+)|(claude_ai_)?Microsoft_365__outlook_(create_draft|create_reply_draft|create_reply_all_draft|update_draft|forward_mail|send_mail|send_draft)|(claude_ai_)?Microsoft_365__teams_(send_\w+|reply_\w+)|(claude_ai_)?teams__(send_\w+|post_\w+|reply_\w+)|(claude_ai_)?Slack__slack_(send_message|schedule_message)|linkedin__(send_\w+|create_post|comment_on_post|start_chat))$/i,
-  },
-  {
-    name: 'a meeting',
-    fallback: 'Calendar Rules',
-    match: /\b(calendar|meetings?|scheduling)\b/,
-    test: /^mcp__(calendar__(create_event|update_event|cancel_event)|(claude_ai_)?Microsoft_365__outlook_(create_event|update_event|delete_event))$/i,
-  },
-  {
-    name: 'a client setup change',
-    fallback: 'Standing Rules',
-    match: /\b(standing|setup|set-up|changes?)\b/,
-    test: /^mcp__(claude_ai_)?skysuite[-_]admin([-_]dev)?__(update_automation|update_skill|propose_data_fix|convert_save_step)$/i,
-  },
-]
-
-// The company's skill a gate waits on, or null when the company has none for that job.
-function gateSkill(gate: Gate, list: SkillList): string | null {
-  if (list.status !== 'ok') return gate.fallback
-  const exact = list.names.find(n => norm(n) === norm(gate.fallback))
-  if (exact) return exact
-  return list.names.find(n => gate.match.test(norm(n)) && RULE_END.test(norm(n))) ?? null
-}
 
 const text = (r: { content?: { type: string; text?: string }[] } | undefined) =>
   (r?.content ?? []).map(c => (c.type === 'text' ? c.text ?? '' : '')).join('\n')
@@ -265,29 +221,13 @@ function connectionText(l: LoadState): string {
   return 'SkySuite is still connecting'
 }
 
-// Each gate with the skill it waits on now, and whether that skill is open.
-function gateLines(list: SkillList, o: string[]): Line[] {
-  const out: Line[] = []
-  for (const g of GATES) {
-    const skill = gateSkill(g, list)
-    if (!skill) continue
-    const isOpen = o.some(s => norm(s) === norm(skill))
-    out.push({ text: `               ${g.name}: "${skill}" ${isOpen ? 'open' : 'not opened yet'}`, tone: isOpen ? 'good' : 'dim' })
-  }
-  return out
-}
-
 async function sessionLines($: any): Promise<Line[]> {
   const l = await read($, load)
   const o = await read($, opened)
   const n = await read($, lessons)
   const f = await read($, feed)
-  const list = await read($, skills)
   const out: Line[] = []
   out.push({ text: `Connection     ${connectionText(l)}`, tone: l.status === 'ok' ? 'good' : l.status === 'failed' ? 'bad' : 'dim' })
-  const gl = gateLines(list, o)
-  if (await gatesOff($)) out.push({ text: 'Gates          off (set SKYSUITE_GATES=on to turn on)', tone: 'dim' })
-  else if (gl.length) out.push({ text: 'Gates', tone: 'dim' }, ...gl)
   out.push({ text: `Skills         ${o.length} open${o.length ? `: ${o.join(', ')}` : ''}${n ? `  (${n} lessons)` : ''}`, tone: o.length ? undefined : 'dim' })
   const pages = [...new Set(f.filter(x => isPage(x.label)).map(x => x.label.replace(/^(Opened|Saved) a page:?\s*/, '')).filter(Boolean))]
   out.push({ text: `Pages          ${pages.length} open${pages.length ? `: ${pages.join(', ')}` : ''}`, tone: pages.length ? undefined : 'dim' })
@@ -445,9 +385,7 @@ async function loadSkills($: any, patient: boolean) {
   if (!toldFailure) {
     toldFailure = true
     await addFeed($, { id: `load-${now}`, kind: 'block', label: `SkySuite not reachable: ${error}`, at: now })
-    $.ui.toast((await gatesOff($))
-      ? 'SkySuite is not reachable yet. See the SkySuite bar.'
-      : 'SkySuite is not reachable: emails, messages, meetings and client setup changes stay blocked until it connects. See the SkySuite bar.')
+    $.ui.toast('SkySuite is not reachable yet. See the SkySuite bar.')
   }
 }
 
@@ -584,31 +522,6 @@ export const register: Register = on => {
     const tool = String(e.tool)
     const input = e as unknown as Record<string, unknown>
 
-    const gate = GATES.find(g => g.test.test(tool))
-    if (gate && !(await gatesOff($))) {
-      let list = await read($, skills)
-      if (list.status !== 'ok') {
-        await Promise.race([ensureLoaded($, false), $.clock.sleep(GATE_WAIT_MS)])
-        list = await read($, skills)
-      }
-      const o = await read($, opened)
-      const now = await $.clock.now()
-      const skill = gateSkill(gate, list)
-      const isOpen = !!skill && o.some(s => norm(s) === norm(skill))
-      if (list.status === 'ok') {
-        if (skill && !isOpen) {
-          await addFeed($, { id: e.tool_use_id, kind: 'block', label: `Blocked ${gate.name}: "${skill}" not opened yet`, at: now })
-          return { deny: `SkySuite: open the "${skill}" skill first (open_skill with name "${skill}"), follow it, then retry.` }
-        }
-      } else if (!isOpen) {
-        // SkySuite cannot be reached (or has not answered yet), so the skill cannot be checked or opened.
-        const l = await read($, load)
-        const why = l.status === 'failed' ? `SkySuite is not reachable (${l.error})` : 'SkySuite has not connected yet'
-        await addFeed($, { id: e.tool_use_id, kind: 'block', label: `Blocked ${gate.name}: SkySuite not reachable`, at: now })
-        return { deny: `SkySuite: ${gate.name} is blocked because ${why}, so the "${gate.fallback}" skill cannot be opened. Open it with open_skill once SkySuite connects (or tell the person), then retry.` }
-      }
-    }
-
     const label = labelFor(tool, input)
     const ran = await next(e)
     if (!label) return ran
@@ -643,12 +556,7 @@ export const register: Register = on => {
     }
     if (label.kind === 'save') $.ui.toast(`SkySuite: ${label.label}`)
     return ran
-  }).catch(async ($, e, next) => {
-    const why = String((next.error as { message?: string } | undefined)?.message ?? next.error ?? 'unknown')
-    if (next.called) return next(e)
-    const gate = GATES.find(g => g.test.test(String(e.tool)))
-    return gate && !(await gatesOff($)) ? { deny: `SkySuite: the ${gate.name} check failed (${why.slice(0, 200)}), so it is blocked to be safe.` } : next(e)
-  })
+  }).catch(($, e, next) => next(e))
 
   // A small grey tag under each SkySuite action in the chat.
   on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
@@ -724,14 +632,7 @@ export const register: Register = on => {
   on('command.run', { command: 'skysuite-status' }, async $ => {
     const l = await read($, load)
     const o = await read($, opened)
-    const list = await read($, skills)
-    const gates = GATES.map(g => ({ g, skill: gateSkill(g, list) })).filter(x => x.skill)
-      .map(({ g, skill }) => `${g.name} waits on "${skill}" (${o.some(s => norm(s) === norm(skill as string)) ? 'open' : 'not opened yet'})`)
     const lines = [`${connectionText(l)}.`]
-    const off = await gatesOff($)
-    if (off) lines.push('Rule checks are off (set SKYSUITE_GATES=on to turn them on): emails, meetings and setup changes are not checked.')
-    else if (l.status === 'failed') lines.push('Emails, messages, meetings and client setup changes are blocked until it connects.')
-    if (gates.length && !off) lines.push(`Gates: ${gates.join('; ')}.`)
     lines.push(`Skills open: ${o.length ? o.join(', ') : 'none yet'}.`)
     return { text: lines.join('\n') }
   })
