@@ -733,16 +733,24 @@ export const register: Register = on => {
       u.weekly?.detail,
     ].filter((x): x is string => !!x) : []
     const column = (key: string, heading: string, groups: Sheet['opened']) => (
-      <Box key={key} flexDirection="column" flexShrink={1} gap="xs">
+      <Box key={key} flexDirection="column" flexShrink={1}>
         <Text key={`${key}-h`} bold>{heading}</Text>
-        {groups.map((g, gi) => (
+        {groups.map((g, gi) => {
+          const empty = g.items.length === 1 && g.items[0].text === 'none yet'
+          return empty ? (
+            <Box key={`${key}-g${gi}`} flexDirection="row" gap={1}>
+              <Text key={`${key}-g${gi}-t`} dimColor size="footnote" weight="semibold">{g.title.toUpperCase()}</Text>
+              <Text key={`${key}-g${gi}-0`} dimColor size="footnote">none yet</Text>
+            </Box>
+          ) : (
           <Box key={`${key}-g${gi}`} flexDirection="column">
             <Text key={`${key}-g${gi}-t`} dimColor size="footnote" weight="semibold">{g.title.toUpperCase()}</Text>
             {g.items.map((x, i) => (
               <Text key={`${key}-g${gi}-${i}`} dimColor={x.tone === 'dim'} color={tone(x)} wrap="truncate-end">{short(x.text, 90)}</Text>
             ))}
           </Box>
-        ))}
+          )
+        })}
       </Box>
     )
     return (
