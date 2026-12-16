@@ -15,6 +15,8 @@ type World = {
   agents?: { name: string; role?: string; owns?: string[] }[]
   // Environment variables the plugin reads.
   env?: Record<string, string>
+  // The SkySuite server's name when it is not a 'skysuite' name (the desktop app lists an id).
+  skyServer?: string
 }
 
 const DEFAULT_SERVERS: Server[] = [
@@ -26,7 +28,7 @@ function world(on: any, w: World) {
   const calls: string[] = []
   const clock = mock.clock(on, { now: 1000 })
   const list = w.servers === 'none' ? undefined : (w.servers ?? DEFAULT_SERVERS)
-  const sky = list?.find(s => /skysuite/i.test(s.name) && !/admin/i.test(s.name))?.name ?? 'SkySuite'
+  const sky = w.skyServer ?? list?.find(s => /skysuite/i.test(s.name) && !/admin/i.test(s.name))?.name ?? 'SkySuite'
   const connected = () => w.connectAt == null || clock.now() >= w.connectAt
   if (list) {
     on('state.get', { plugin: 'engine', key: 'servers' } as any, () => ({
@@ -163,6 +165,23 @@ test('finds the connector under whatever name the engine lists', async ($, on) =
   expect(calls[0]).toBe('SkySuite (work)/list_skills')
   expect(calls.some(c => c.startsWith('skysuite-admin'))).toBe(false)
   expect(await status($)).toContain('SkySuite connected')
+})
+
+test('finds the connector the desktop app lists under an id, and counts its skills as SkySuite', async ($, on) => {
+  const id = 'badd72f2-8e18-4dac-8ede-2414b69d95f8'
+  const { calls, clock } = world(on, {
+    skills: ALL_RULES,
+    skyServer: id,
+    servers: [
+      { name: '7a4c360f-ce9d-49f9-9bd5-d8d35db8a75f', state: 'connected' },
+      { name: id, state: 'connected' },
+    ],
+  })
+  await start($, clock)
+  expect(await status($)).toContain('SkySuite connected')
+  expect(calls).toContain(`${id}/list_skills`)
+  await $.tool.call({ tool: `mcp__${id}__open_skill`, name: 'Email Rules' } as any)
+  expect(await status($)).toContain('Skills open: Email Rules')
 })
 
 test('says to sign in when the engine lists the connector as needing sign-in', async ($, on) => {
