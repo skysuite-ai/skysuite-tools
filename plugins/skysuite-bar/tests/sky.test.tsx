@@ -18,6 +18,8 @@ type World = {
   // The SkySuite server's name when it is not a 'skysuite' name (the desktop app lists an id).
   skyServer?: string
   rateLimits?: { kind: string; percentUsed: number; resetsAt?: string }[]
+  // The /context breakdown session.usage returns, when asked for.
+  breakdown?: unknown
 }
 
 const DEFAULT_SERVERS: Server[] = [
@@ -56,7 +58,7 @@ function world(on: any, w: World) {
   })
   mock.env(on, { SKYSUITE_ROUTER: 'on', ...(w.env ?? {}) })
   on('session.info', () => ({ value: { transcriptPath: '' } }))
-  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200000, tokens: 50000, percent: 25 }, rateLimits: w.rateLimits ?? [] } }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200000, tokens: 50000, percent: 25, ...(w.breakdown ? { breakdown: w.breakdown } : {}) }, rateLimits: w.rateLimits ?? [] } }))
   on('fs.read', (_: any, e: any) => (String(e.path).endsWith('plugin.json') ? { value: JSON.stringify({ name: 'skysuite', version: '9.9.9' }) } : { value: '' }))
   on('command.register', () => ({ value: { command: 'skysuite-status' } }))
   on('ui.toast', (_: any, e: any) => { calls.push('toast:' + JSON.stringify(e)); return { value: undefined } })
@@ -249,8 +251,8 @@ test('bar and tags render', async ($, on) => {
     await ui.press({ key: 'sky-activity' })
     expect(await ui.find({ type: 'Text', text: /SkySuite connected/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /Context 25% full/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /^Opened$/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /^This session$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^Loaded into this chat$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^What Claude did$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /SkySuite plugin v9\.9\.9/ })).toBeDefined()
     await ui.press({ key: 'sky-activity' }) // close it again: the open state is shared by every surface
     await ui.unmount()
@@ -283,9 +285,11 @@ test('opened pages show their title, not their id', async ($, on) => {
   await $.tool.call({ tool: 'mcp__SkySuite__open_memory', id, part: 2 } as any)
   const ui = await $.ui.mount({ plugin: 'skysuite-bar', surface: 'terminal', component: 'AbovePrompt', props: { bodyColumns: 160 } } as any)
   await ui.press({ key: 'sky-activity' })
+  await ui.press({ key: 'sky-x-agent-' })
   const texts = (await ui.findAll({ type: 'Text' })).map((x: any) => String(x.text))
-  expect(texts).toContain('PAGES 1')
-  expect(texts).toContain('Bowery onboarding')
+  expect(texts).toContain('PAGE')
+  expect(texts.filter(t => t === 'Bowery onboarding').length).toBe(1) // opened twice, listed once
+  await ui.press({ key: 'sky-x-agent-' })
   expect(texts.join(' ')).not.toContain(id)
   await ui.press({ key: 'sky-activity' })
   await ui.unmount()
@@ -439,4 +443,62 @@ test('Agents: picking one tints the bar, names it, and each prompt tells Claude 
   await submit($, clock, 'what else is on for today?')
   expect((contexts.at(-1) ?? []).some(c => c.includes('SkySuite agent picked'))).toBe(false)
   expect(await status($)).toContain('Agent: Auto')
+})
+
+test('Activity: what loaded, SkySuite vs Claude, per agent, collapsed until opened', async ($, on) => {
+  const breakdown = {
+    totalTokens: 40000, percentage: 20,
+    categories: [{ id: 'system_prompt', tokens: 8000 }, { id: 'mcp_instructions', tokens: 3000 }, { id: 'messages', tokens: 20000 }],
+    memoryFiles: [{ path: '/repo/CLAUDE.md', type: 'Project', tokens: 1200 }],
+    mcpTools: [{ name: 'mcp__SkySuite__open_skill', serverName: 'SkySuite', tokens: 4000 }, { name: 'mcp__slack__read', serverName: 'slack', tokens: 2000 }],
+  }
+  const { clock } = world(on, { skills: ['Email Rules'], agents: [{ name: 'Otto', role: 'Underwriting' }, { name: 'Sally', role: 'Sales' }], breakdown })
+  await start($, clock)
+  await openSkill($, 'Email Rules') // Auto
+  await $.tool.call({ tool: 'Read', file_path: '/repo/notes/plan.md' } as any)
+  const ui = await $.ui.mount({ plugin: 'skysuite-bar', surface: 'desktop', component: 'AbovePrompt', props: { bodyColumns: 160 } } as any)
+  await ui.press({ key: 'sky-agents' })
+  await ui.press({ key: 'sky-agent-0' }) // Otto
+  await $.tool.call({ tool: 'mcp__SkySuite__list_agents', agent: 'Otto' } as any)
+  await $.tool.call({ tool: 'mcp__slack__read_channel', channel: 'deals' } as any)
+  await $.tool.call({ tool: 'mcp__SkySuite__save_memory', text: 'x' } as any) // a change, not a load
+  await ui.press({ key: 'sky-activity' })
+  const texts = async () => (await ui.findAll({ type: 'Text' })).map((x: any) => String(x.text))
+  let t = await texts()
+  // Collapsed: one line per group, no item rows yet.
+  expect(t).toContain('At start')
+  expect(t).toContain('Auto')
+  expect(t).toContain('● Otto')
+  expect(t.some(x => /☁ playbook/.test(x) && /✳ 1 from Claude/.test(x))).toBe(true)
+  expect(t).not.toContain('plan.md')
+  expect(t.some(x => /^☁ SkySuite ~/.test(x))).toBe(true)
+  expect(t.some(x => /^✳ Claude ~/.test(x))).toBe(true)
+  expect(t.some(x => /connector instructions, shared/.test(x))).toBe(true)
+  // Opened: each item with its source.
+  await ui.press({ key: 'sky-x-start' })
+  await ui.press({ key: 'sky-x-agent-' })
+  await ui.press({ key: 'sky-x-agent-otto' })
+  t = await texts()
+  for (const x of ["Claude's system prompt", 'CLAUDE.md (Project)', 'SkySuite tools (1)', 'Slack tools (1)', 'Email Rules', 'plan.md', 'Otto playbook', 'Slack: read channel']) expect(t).toContain(x)
+  expect(t.filter(x => x === 'Saved an instruction').length).toBe(1) // under Changes only, never as a load
+  expect(t).not.toContain('Save memory')
+  expect(t.filter(x => x === '☁').length).toBeGreaterThanOrEqual(3)
+  expect(t.filter(x => x === '✳').length).toBeGreaterThanOrEqual(4)
+  await ui.unmount()
+})
+
+test('Activity: changes and steps show the latest 3, with +N more', async ($, on) => {
+  const { clock } = world(on, { skills: ['Email Rules'] })
+  await start($, clock)
+  for (let i = 0; i < 5; i++) await $.tool.call({ tool: 'mcp__SkySuite__create_todo', title: `T${i}` } as any)
+  const ui = await $.ui.mount({ plugin: 'skysuite-bar', surface: 'terminal', component: 'AbovePrompt', props: { bodyColumns: 160 } } as any)
+  await ui.press({ key: 'sky-activity' })
+  let t = (await ui.findAll({ type: 'Text' })).map((x: any) => String(x.text))
+  expect(t).toContain('CHANGES 5')
+  expect(t.filter(x => /^Created a to-do/.test(x)).length).toBe(3)
+  expect(t[0]).toBeDefined()
+  await ui.press({ key: 'sky-x-changes' })
+  t = (await ui.findAll({ type: 'Text' })).map((x: any) => String(x.text))
+  expect(t.filter(x => /^Created a to-do/.test(x)).length).toBe(5)
+  await ui.unmount()
 })

@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import type { AgentList, FeedItem, LoadState, SkillList } from '../types'
+import type { AgentList, FeedItem, LoadedItem, LoadState, SkillList } from '../types'
 
 // SkySuite in Claude, made visible.
 // 1. SkySuite itself sends the company rules and newest notes when the connector connects (its MCP
@@ -45,6 +45,9 @@ const routed = atom({ plugin: 'skysuite-bar', key: 'routed' } as const, [] as st
 // The agent the person picked in the bar ('' = Auto: Claude decides, with the route note if it is on).
 const chosen = atom({ plugin: 'skysuite-bar', key: 'chosen' } as const, '', { shape: 'chosen-1' })
 const tokensRead = atom({ plugin: 'skysuite-bar', key: 'tokensRead' } as const, 0, { shape: 'tokensRead-1' })
+// What loaded into Claude's context this session (display only: never fed back into the chat).
+const loaded = atom({ plugin: 'skysuite-bar', key: 'loaded' } as const, [] as LoadedItem[], { shape: 'loaded-1' })
+const expanded = atom({ plugin: 'skysuite-bar', key: 'expanded' } as const, [] as string[], { shape: 'expanded-1' })
 
 // The bar's icons: the SkySuite website's own (lucide) for Knowledge (Orbit), Deals (Briefcase) and To-dos
 // (ListTodo); Activity (what this session opened, saved and was stopped from, plus how full the context is)
@@ -229,34 +232,176 @@ function connectionText(l: LoadState): string {
   return 'SkySuite is still connecting'
 }
 
-// What the Activity sheet shows: two lists side by side, what was opened and what happened.
+// What the Activity sheet shows. Left: what loaded into the chat, at start and then per agent, each
+// item marked as SkySuite's or Claude's own. Right: what Claude did (changes, then other steps).
+// Everything is collapsed to one line per group until the person opens it.
 type Item = { text: string; tone?: 'good' | 'bad' | 'dim' }
-type Sheet = { opened: { title: string; items: Item[] }[]; session: { title: string; items: Item[] }[] }
+type Shown = Omit<LoadedItem, 'agent' | 'at'>
+type LoadGroup = { key: string; name: string; color?: string; items: Shown[] }
+type Sheet = { start: LoadGroup | null; agents: LoadGroup[]; changes: Item[]; steps: Item[]; split: { sky: number; claude: number; shared: number } | null }
 
-async function sheet($: any): Promise<Sheet> {
-  const o = await read($, opened)
-  const n = await read($, lessons)
+const baseName = (p: unknown) => String(p ?? '').split(/[\\/]/).filter(Boolean).pop() ?? ''
+
+// What Claude had before the first message, from the app's own /context breakdown.
+function startItems(b: any): Shown[] {
+  if (!b || !Array.isArray(b.categories)) return []
+  const cat = (id: string) => Number(b.categories.find((c: any) => c?.id === id)?.tokens ?? 0)
+  const out: Shown[] = []
+  const add = (src: Shown['src'], kind: Shown['kind'], label: string, tokens: number) => { if (tokens > 0) out.push({ src, kind, label, tokens }) }
+  add('claude', 'instructions', "Claude's system prompt", cat('system_prompt'))
+  add('claude', 'tools', "Claude's built-in tools", cat('system_tools'))
+  for (const f of (Array.isArray(b.memoryFiles) ? b.memoryFiles : [])) add('claude', 'instructions', `${baseName(f?.path)}${f?.type ? ` (${f.type})` : ''}`, Number(f?.tokens ?? 0))
+  const servers = new Map<string, { n: number; tokens: number }>()
+  for (const t of (Array.isArray(b.mcpTools) ? b.mcpTools : [])) {
+    const k = String(t?.serverName ?? '')
+    const cur = servers.get(k) ?? { n: 0, tokens: 0 }
+    servers.set(k, { n: cur.n + 1, tokens: cur.tokens + Number(t?.tokens ?? 0) })
+  }
+  for (const [server, v] of servers) {
+    const sky = isSkySuiteServer(server) || server === learnedServer
+    add(sky ? 'sky' : 'claude', 'tools', `${sky ? 'SkySuite' : prettyServer(server)} tools (${v.n})`, v.tokens)
+  }
+  add('shared', 'instructions', 'Connector instructions (SkySuite rules and notes, plus other connectors)', cat('mcp_instructions'))
+  const total = Number(b.skills?.totalSkills ?? 0)
+  add('claude', 'skill', `Skill list${total ? ` (${total})` : ''}`, cat('skills'))
+  add('claude', 'tools', 'Agent list', cat('custom_agents'))
+  return out
+}
+
+async function sheet($: any, breakdown: any, tokensNow: number | null): Promise<Sheet> {
   const f = await read($, feed)
-  const pages = [...new Set(f.filter(x => isPage(x.label)).map(x => x.label.replace(/^(Opened|Saved) a page:?\s*/, '')).filter(Boolean))]
+  const l = await read($, loaded)
   const changes = [...f].reverse().filter(x => x.kind === 'save')
   const steps = [...f].reverse().filter(x => x.kind !== 'load' && x.kind !== 'save' && !isPage(x.label) && !/^Opened skill/.test(x.label))
-  const none = (items: Item[]) => (items.length ? items : [{ text: 'none yet', tone: 'dim' as const }])
-  return {
-    opened: [
-      { title: `Skills ${o.length}${n ? ` · ${n} lessons` : ''}`, items: none(o.map(x => ({ text: x }))) },
-      { title: `Pages ${pages.length}`, items: none(pages.map(x => ({ text: x }))) },
-    ],
-    session: [
-      { title: `Changes ${changes.length}`, items: none(changes.map(c => ({ text: c.label, tone: 'good' as const }))) },
-      { title: `Steps ${steps.length}`, items: none(steps.slice(0, 40).map(x => ({ text: x.kind === 'block' ? `Stopped: ${x.label}` : x.label, tone: x.kind === 'block' ? 'bad' as const : 'dim' as const }))) },
-    ],
+  const st = startItems(breakdown)
+  const groups = new Map<string, LoadGroup>()
+  for (const x of l) {
+    const key = x.agent ? `agent:${norm(x.agent)}` : 'agent:'
+    const g = groups.get(key) ?? { key, name: x.agent || 'Auto', color: x.agent ? agentColor(x.agent).fg : undefined, items: [] }
+    g.items.push({ src: x.src, kind: x.kind, label: x.label, tokens: x.tokens })
+    groups.set(key, g)
   }
+  const all = [...st, ...l]
+  const sum = (src: Shown['src']) => all.filter(x => x.src === src).reduce((n, x) => n + (x.tokens || 0), 0)
+  const used = Number(breakdown?.totalTokens ?? tokensNow ?? 0)
+  const sky = sum('sky')
+  const shared = sum('shared')
+  const split = used > 0 ? { sky, shared, claude: Math.max(0, used - sky - shared) } : null
+  return {
+    start: st.length ? { key: 'start', name: 'At start', items: st } : null,
+    agents: [...groups.values()],
+    changes: changes.map(c => ({ text: c.label, tone: 'good' as const })),
+    steps: steps.slice(0, 40).map(x => ({ text: x.kind === 'block' ? `Stopped: ${x.label}` : x.label, tone: x.kind === 'block' ? 'bad' as const : 'dim' as const })),
+    split,
+  }
+}
+
+const KIND_TAG: Record<LoadedItem['kind'], string> = {
+  instructions: 'INSTRUCTIONS', skill: 'SKILL', page: 'PAGE', memory: 'MEMORY', data: 'DATA',
+  file: 'FILE', web: 'WEB', connector: 'CONNECTOR', tools: 'TOOLS',
+}
+const SRC = {
+  sky: { glyph: '☁', color: '#2E9BF0' },
+  claude: { glyph: '✳', color: '#D97757' },
+  shared: { glyph: '☁✳', color: '#8B8F98' },
+} as const
+
+// One line for a closed group: "☁ playbook, 3 skills, 2 pages · ✳ 4" (at start: counts and size).
+function groupSummary(g: LoadGroup): string {
+  const sky = g.items.filter(x => x.src === 'sky')
+  const claude = g.items.filter(x => x.src === 'claude').length
+  const count = (kind: Shown['kind'], one: string, many: string) => {
+    const n = sky.filter(x => x.kind === kind && !/ playbook$/.test(x.label)).length
+    return n ? (n === 1 ? `1 ${one}` : `${n} ${many}`) : ''
+  }
+  const parts = [
+    sky.some(x => / playbook$/.test(x.label)) ? 'playbook' : '',
+    count('instructions', 'instructions', 'instructions'), count('skill', 'skill', 'skills'), count('page', 'page', 'pages'),
+    count('memory', 'search', 'searches'), count('data', 'read', 'reads'), count('tools', 'tool set', 'tool sets'),
+  ].filter(Boolean)
+  const tokens = g.items.reduce((n, x) => n + (x.tokens || 0), 0)
+  return [parts.length ? `☁ ${parts.join(', ')}` : '', claude ? `✳ ${claude} from Claude` : '', tokens ? `~${kTokens(tokens)}` : '']
+    .filter(Boolean).join('  ·  ')
+}
+
+// Rough tokens a tool result adds: its text over four.
+function estTokens(ran: unknown): number {
+  let chars = 0
+  const walk = (v: unknown, depth: number) => {
+    if (depth > 6 || v == null) return
+    if (typeof v === 'string') { chars += v.length; return }
+    if (Array.isArray(v)) { v.forEach(x => walk(x, depth + 1)); return }
+    if (typeof v === 'object') Object.values(v as Record<string, unknown>).forEach(x => walk(x, depth + 1))
+  }
+  walk((ran as any)?.result ?? ran, 0)
+  return Math.round(chars / 4)
+}
+
+const prettyServer = (server: string) => {
+  const t = server.replace(/^claude_ai_/i, '').replace(/[_-]+/g, ' ').trim()
+  return t ? t[0]!.toUpperCase() + t.slice(1) : 'Connector'
+}
+const sentence = (t: string) => (t ? t[0]!.toUpperCase() + t.slice(1) : t)
+
+// What a tool call loaded into the chat, or null for one that loads nothing worth listing (edits,
+// shell commands, searches of the code) and for SkySuite saves (those are changes).
+function loadedFor(tool: string, input: Record<string, unknown>, ran: unknown, list: SkillList): Omit<Shown, 'tokens'> | null {
+  const sky = skysuiteToolName(tool)
+  if (sky != null) {
+    if (SAVES[sky]) return null
+    switch (sky) {
+      case 'open_skill': case 'get_skill':
+        return { src: 'sky', kind: 'skill', label: short(openedName(String(input.name ?? input.skill ?? ''), ran, list), 60) }
+      case 'open_memory': {
+        const t = openedPageTitle(ran) || pageTitles.get(String(input.id ?? '').trim()) || String(input.title ?? '')
+        return { src: 'sky', kind: 'page', label: t ? short(t, 60) : 'A page' }
+      }
+      case 'read_memory': return { src: 'sky', kind: 'instructions', label: 'Rules and saved notes' }
+      case 'get_started': return { src: 'sky', kind: 'instructions', label: 'Start here guide' }
+      case 'list_agents': {
+        const a = input.agent ?? input.name ?? input.agentName
+        return { src: 'sky', kind: 'instructions', label: a ? `${short(a, 30)} playbook` : 'Agent list' }
+      }
+      case 'search_memory': return { src: 'sky', kind: 'memory', label: `Search: "${short(input.query, 40)}"` }
+      default: {
+        const d = input.name ?? input.deal ?? input.query ?? input.q ?? input.title
+        return { src: 'sky', kind: 'data', label: `${sentence(sky.replace(/_/g, ' '))}${d ? `: ${short(d, 40)}` : ''}` }
+      }
+    }
+  }
+  if (ADMIN_TOOL.test(tool)) return null
+  switch (tool) {
+    case 'Read': return input.file_path ? { src: 'claude', kind: 'file', label: short(baseName(input.file_path), 60) } : null
+    case 'WebFetch': {
+      let host = ''
+      try { host = new URL(String(input.url ?? '')).host } catch { /* not a URL */ }
+      return { src: 'claude', kind: 'web', label: host || 'A web page' }
+    }
+    case 'WebSearch': return { src: 'claude', kind: 'web', label: `Search: "${short(input.query, 40)}"` }
+    case 'Skill': return input.skill ? { src: 'claude', kind: 'skill', label: short(input.skill, 60) } : null
+  }
+  const m = tool.match(/^mcp__(.+?)__(.+)$/)
+  if (m) return { src: 'claude', kind: 'connector', label: `${prettyServer(m[1]!)}: ${String(m[2]).replace(/_/g, ' ')}` }
+  return null
+}
+
+async function noteLoaded($: any, tool: string, input: Record<string, unknown>, ran: unknown) {
+  const what = loadedFor(tool, input, ran, await read($, skills))
+  if (!what) return
+  const agent = await read($, chosen)
+  const tokens = estTokens(ran)
+  const at = await $.clock.now()
+  await update($, loaded, list => {
+    const i = list.findIndex(x => x.src === what.src && x.kind === what.kind && x.label === what.label && norm(x.agent) === norm(agent))
+    if (i >= 0) return list.map((x, j) => (j === i ? { ...x, tokens: x.tokens + tokens } : x))
+    return [...list, { ...what, agent, tokens, at }].slice(-300)
+  })
 }
 
 // Usage: the context meter (same figure as the app's own: the /context breakdown, compaction window)
 // and the account's 5-hour and weekly limits, when on a subscription.
 type Meter = { pct: number; label: string; detail: string }
-type Usage = { context: Meter | null; fiveHour: Meter | null; weekly: Meter | null; tokensNow: number | null; window: number | null }
+type Usage = { context: Meter | null; fiveHour: Meter | null; weekly: Meter | null; tokensNow: number | null; window: number | null; breakdown?: any }
 
 const kTokens = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n))
 function resetText(iso?: string): string {
@@ -276,6 +421,7 @@ async function usage($: any): Promise<Usage> {
     const u = await $.session.usage({ breakdown: 'summary' })
     const b = u?.context?.breakdown
     const c = u?.context
+    out.breakdown = b
     const pct = b && typeof b.percentage === 'number' ? b.percentage
       : c?.tokens && c?.window ? (c.tokens / c.window) * 100
       : typeof c?.percent === 'number' ? c.percent : null
@@ -622,9 +768,10 @@ export const register: Register = on => {
 
     const label = labelFor(tool, input)
     const ran = await next(e)
+    const failed = ran.deny !== undefined || ran.isError === true
+    if (!failed) { try { await noteLoaded($, tool, input, ran) } catch { /* the list is display only */ } }
     if (!label) return ran
 
-    const failed = ran.deny !== undefined || ran.isError === true
     const now = await $.clock.now()
     if (failed) {
       await addFeed($, { id: e.tool_use_id, kind: 'block', label: `Failed: ${label.label}`, at: now })
@@ -724,7 +871,11 @@ export const register: Register = on => {
       ) : (
         <Text key={key} color={meterTone(m.pct)} dimColor={m.pct < 60}>{`${letter} ${m.pct}%`}</Text>
       )
-    const s = open ? await sheet($) : null
+    const s = open ? await sheet($, u.breakdown, u.tokensNow) : null
+    const ex = open ? await read($, expanded) : []
+    const isEx = (k: string) => ex.includes(k)
+    const flip = (k: string) => () => update($, expanded, cur => (cur.includes(k) ? cur.filter(x => x !== k) : [...cur, k]))
+    const keyOf = (k: string) => `sky-x-${k.replace(/[^a-z0-9]+/gi, '-') || 'auto'}`
     const total = open ? await read($, tokensRead) : 0
     const facts = open ? [
       u.context?.detail,
@@ -732,19 +883,55 @@ export const register: Register = on => {
       u.fiveHour?.detail,
       u.weekly?.detail,
     ].filter((x): x is string => !!x) : []
-    const column = (key: string, heading: string, groups: Sheet['opened']) => (
-      <Box key={key} flexDirection="column" flexShrink={1} gap="xs">
-        <Text key={`${key}-h`} bold>{heading}</Text>
-        {groups.map((g, gi) => (
-          <Box key={`${key}-g${gi}`} flexDirection="column">
-            <Text key={`${key}-g${gi}-t`} dimColor size="footnote" weight="semibold">{g.title.toUpperCase()}</Text>
-            {g.items.map((x, i) => (
-              <Text key={`${key}-g${gi}-${i}`} dimColor={x.tone === 'dim'} color={tone(x)} wrap="truncate-end">{short(x.text, 90)}</Text>
-            ))}
-          </Box>
-        ))}
+    // A line that opens or closes a group: a plain card where pictures draw, a text button in the terminal.
+    const link = (key: string, children: any, label: string, onPress: () => void) =>
+      Svg ? (
+        <Button key={key} label={label} plain onPress={onPress}>
+          <Box key={`${key}-row`} flexDirection="row" gap={1} alignItems="center">{children}</Box>
+        </Button>
+      ) : (
+        <Button key={key} label={label} dimColor onPress={onPress} />
+      )
+    const loadRow = (key: string, x: Shown) => (
+      <Box key={key} flexDirection="row" gap={1}>
+        <Text key={`${key}-s`} color={SRC[x.src].color} bold>{SRC[x.src].glyph}</Text>
+        <Text key={`${key}-k`} dimColor size="footnote" weight="semibold">{KIND_TAG[x.kind]}</Text>
+        <Text key={`${key}-l`} wrap="truncate-end">{short(x.label, 70)}</Text>
+        {x.tokens >= 100 ? <Text key={`${key}-t`} dimColor size="footnote">{`~${kTokens(x.tokens)}`}</Text> : null}
       </Box>
     )
+    const loadGroup = (g: LoadGroup) => {
+      const k = g.key
+      const shut = !isEx(k)
+      const sum = groupSummary(g)
+      const label = `${shut ? '▸' : '▾'} ${g.name}${sum ? `  ${sum}` : ''}`
+      return (
+        <Box key={`${keyOf(k)}-g`} flexDirection="column">
+          {link(keyOf(k), [
+            <Text key={`${keyOf(k)}-a`} dimColor>{shut ? '▸' : '▾'}</Text>,
+            <Text key={`${keyOf(k)}-n`} bold color={g.color}>{`${g.color ? '● ' : ''}${g.name}`}</Text>,
+            sum ? <Text key={`${keyOf(k)}-m`} dimColor>{sum}</Text> : null,
+          ], label, flip(k))}
+          {!shut && g.items.map((x, i) => loadRow(`${keyOf(k)}-${i}`, x))}
+        </Box>
+      )
+    }
+    const doneList = (k: 'changes' | 'steps', title: string, items: Item[]) => {
+      const shut = !isEx(k)
+      const shown = shut ? items.slice(0, 3) : items
+      return (
+        <Box key={`sky-${k}`} flexDirection="column">
+          <Box key={`sky-${k}-h`} flexDirection="row" gap={1}>
+            <Text key={`sky-${k}-t`} dimColor size="footnote" weight="semibold">{`${title} ${items.length}`.toUpperCase()}</Text>
+            {!items.length ? <Text key={`sky-${k}-0`} dimColor size="footnote">none yet</Text> : null}
+          </Box>
+          {shown.map((x, i) => (
+            <Text key={`sky-${k}-${i}`} dimColor={x.tone === 'dim'} color={tone(x)} wrap="truncate-end">{short(x.text, 90)}</Text>
+          ))}
+          {items.length > 3 ? link(`sky-x-${k}`, [<Text key={`sky-x-${k}-t`} color="#2E9BF0" size="footnote">{shut ? `+${items.length - 3} more` : 'show less'}</Text>], shut ? `+${items.length - 3} more` : 'show less', flip(k)) : null}
+        </Box>
+      )
+    }
     return (
       <Box flexDirection="column" padding={pc ? 'xs' : 0} backgroundColor={pc?.bg}>
         <Box flexDirection="row" gap={1} alignItems="center">
@@ -800,8 +987,24 @@ export const register: Register = on => {
               {facts.length > 0 && <Text dimColor>{facts.join('  ·  ')}</Text>}
             </Box>
             <Box flexDirection="row" gap="xl">
-              {column('sky-col-open', 'Opened', s.opened)}
-              {column('sky-col-session', 'This session', s.session)}
+              <Box key="sky-col-loaded" flexDirection="column" flexShrink={1}>
+                <Text key="sky-col-loaded-h" bold>Loaded into this chat</Text>
+                {s.split ? (
+                  <Box key="sky-split" flexDirection="row" gap={1}>
+                    <Text key="sky-split-s" color={SRC.sky.color}>{`☁ SkySuite ~${kTokens(s.split.sky)}`}</Text>
+                    <Text key="sky-split-c" color={SRC.claude.color}>{`✳ Claude ~${kTokens(s.split.claude)}`}</Text>
+                    {s.split.shared ? <Text key="sky-split-x" dimColor size="footnote">{`· ~${kTokens(s.split.shared)} connector instructions, shared`}</Text> : null}
+                  </Box>
+                ) : null}
+                {s.start ? loadGroup(s.start) : null}
+                {s.agents.map(loadGroup)}
+                {!s.start && !s.agents.length ? <Text key="sky-loaded-0" dimColor>Nothing loaded yet</Text> : null}
+              </Box>
+              <Box key="sky-col-done" flexDirection="column" flexShrink={1}>
+                <Text key="sky-col-done-h" bold>What Claude did</Text>
+                {doneList('changes', 'Changes', s.changes)}
+                {doneList('steps', 'Steps', s.steps)}
+              </Box>
             </Box>
             {pluginVersion && (
               <Box flexDirection="row" justifyContent="flex-end">

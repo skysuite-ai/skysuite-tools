@@ -6,6 +6,17 @@ export type LoadState = {
   error?: string
   at?: number
 }
+/** Something loaded into Claude's context this session, and where it came from: SkySuite ('sky') or Claude's own tools ('claude'). */
+export type LoadedItem = {
+  src: 'sky' | 'claude' | 'shared'
+  kind: 'instructions' | 'skill' | 'page' | 'memory' | 'data' | 'file' | 'web' | 'connector' | 'tools'
+  label: string
+  /** The agent picked in the bar when it loaded ('' = Auto). */
+  agent: string
+  /** Estimated tokens it added. */
+  tokens: number
+  at: number
+}
 export type FeedItem = { id: string; kind: 'pull' | 'save' | 'block' | 'load'; label: string; at: number }
 /** The company's skills from list_skills. `failed` (the list could not be read) is not the same as an empty list. */
 export type SkillList = {
@@ -36,6 +47,10 @@ declare module 'claude-code' {
       tokensRead: Shaped<number>
       /** The agent the person picked in the bar ('' = Auto). */
       chosen: Shaped<string>
+      /** What loaded into Claude's context this session, SkySuite's and Claude's own. */
+      loaded: Shaped<LoadedItem[]>
+      /** Which Activity sheet groups the person opened ('start', 'agent:Name', 'changes', 'steps'). */
+      expanded: Shaped<string[]>
     }
   }
 }
