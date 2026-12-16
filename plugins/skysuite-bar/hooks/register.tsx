@@ -67,6 +67,20 @@ async function routerOff($: any): Promise<boolean> {
 // and the official SkySuite plugin's copy, mcp__plugin_skysuite_skysuite__x.
 const SKYSUITE_TOOL = /^mcp__(claude_ai_|plugin_skysuite_)?skysuite(_\w+)?__(\w+)$/i
 const ADMIN_TOOL = /^mcp__(claude_ai_)?skysuite[-_]admin([-_]dev)?__(\w+)$/i
+// The server that answered as SkySuite this session. The desktop app lists a claude.ai connector
+// under an id (badd72f2-...), not its name, so the name rules above miss it until it is learned.
+let learnedServer: string | undefined
+const toolPrefix = (server: string) => `mcp__${server.replace(/[^A-Za-z0-9_-]/g, '_')}__`
+// The SkySuite tool's own name (open_skill), or null for any other tool.
+function skysuiteToolName(tool: string): string | null {
+  const m = tool.match(SKYSUITE_TOOL)
+  if (m) return m[3] ?? null
+  if (learnedServer) {
+    const p = toolPrefix(learnedServer)
+    if (tool.startsWith(p) && /^\w+$/.test(tool.slice(p.length))) return tool.slice(p.length)
+  }
+  return null
+}
 
 const SAVES: Record<string, string> = {
   save_memory: 'Saved an instruction',
@@ -140,9 +154,9 @@ const short = (s: unknown, n = 48) => {
 }
 
 function labelFor(tool: string, input: Record<string, unknown>): { kind: 'pull' | 'save'; label: string } | null {
-  const m = tool.match(SKYSUITE_TOOL) ?? tool.match(ADMIN_TOOL)
-  if (!m) return null
-  const name = m[m.length - 1] ?? ''
+  const admin = tool.match(ADMIN_TOOL)
+  const name = skysuiteToolName(tool) ?? (admin ? admin[admin.length - 1] ?? '' : null)
+  if (name == null) return null
   if (SAVES[name]) {
     const d = input.skill ?? input.name ?? input.title ?? input.automationName ?? input.company
     const what = d ? `: ${short(d, 50)}` : ''
@@ -168,9 +182,11 @@ function labelFor(tool: string, input: Record<string, unknown>): { kind: 'pull' 
 const FALLBACK_SERVERS = ['SkySuite', 'claude.ai SkySuite', 'skysuite', 'plugin:skysuite:skysuite']
 const isSkySuiteServer = (name: string) => /skysuite/i.test(name) && !/admin/i.test(name)
 // Errors that mean "no such server here (yet)", not a real answer from SkySuite.
-const MISSING = /no such server|server not found|unknown server|not connected|no implementation|connector not found|not available/i
+const MISSING = /no such server|server not found|unknown server|not connected|no connected MCP tool|no implementation|connector not found|not available/i
 
-type ServerPlan = { names: string[]; problem?: string }
+// names: servers to call. probe: other connected servers that may be SkySuite under an id name,
+// tried only with the skill-list check, whose reply proves it is SkySuite.
+type ServerPlan = { names: string[]; probe: string[]; problem?: string }
 
 // The SkySuite servers to call, from the engine's own server list. Where the host serves no list,
 // or the list does not hold the connector yet, the usual names are tried.
@@ -180,16 +196,22 @@ async function skysuiteServers($: any): Promise<ServerPlan> {
     const r = await $.state.get({ plugin: 'engine', key: 'servers' })
     list = r?.value
   } catch { /* the host serves no server list */ }
-  if (!Array.isArray(list)) return { names: FALLBACK_SERVERS }
+  const learned = learnedServer ? [learnedServer] : []
+  if (!Array.isArray(list)) return { names: [...new Set([...learned, ...FALLBACK_SERVERS])], probe: [] }
   const sky = list.filter(s => isSkySuiteServer(String(s?.name ?? '')))
-  if (!sky.length) return { names: FALLBACK_SERVERS }
+  if (!sky.length) {
+    const probe = list
+      .filter(s => s?.state === 'connected' && !/admin/i.test(String(s.name)) && !learned.includes(s.name))
+      .map(s => String(s.name))
+    return { names: [...new Set([...learned, ...FALLBACK_SERVERS])], probe }
+  }
   const connected = sky.filter(s => s.state === 'connected').map(s => s.name)
-  if (connected.length || sky.some(s => s.state === 'pending')) return { names: connected }
+  if (connected.length || sky.some(s => s.state === 'pending')) return { names: connected, probe: [] }
   const state = sky[0]?.state
   const problem = state === 'needs-auth'
     ? 'the SkySuite connector needs you to sign in (/mcp)'
     : state === 'disabled' ? 'the SkySuite connector is turned off (/mcp)' : 'the SkySuite connector failed to connect (/mcp)'
-  return { names: [], problem }
+  return { names: [], probe: [], problem }
 }
 
 async function withTimeout<T>($: any, work: Promise<T>, ms: number, what: string): Promise<T> {
@@ -204,17 +226,21 @@ type Attempt = { ok: true; body: string } | { ok: false; error: string; real: bo
 async function callOnce($: any, tool: string, args: Record<string, unknown>, accept: (body: string) => boolean): Promise<Attempt> {
   const plan = await skysuiteServers($)
   let real: string | undefined
-  for (const server of plan.names) {
+  for (const [server, probing] of [...plan.names.map(n => [n, false] as const), ...(tool === 'list_skills' ? plan.probe.map(n => [n, true] as const) : [])]) {
     let msg: string
     try {
       const r = await withTimeout($, $.mcp.call(server, tool, args) as Promise<any>, CALL_TIMEOUT_MS, `SkySuite ${tool}`)
       const body = text(r)
-      if (!r?.isError && accept(body)) return { ok: true, body }
+      if (!r?.isError && accept(body) && (!probing || parsePage(body) != null)) {
+        learnedServer = server
+        return { ok: true, body }
+      }
       msg = body || 'empty reply'
     } catch (err) {
       msg = String((err as Error)?.message ?? err)
     }
-    if (!real && !MISSING.test(msg)) real = short(msg, 80)
+    // A probed server that is not SkySuite says nothing about SkySuite.
+    if (!probing && !real && !MISSING.test(msg)) real = short(msg, 80)
   }
   if (real) return { ok: false, error: real, real: true }
   if (plan.problem) return { ok: false, error: plan.problem, real: true }
@@ -601,7 +627,7 @@ export const register: Register = on => {
       }
     }
     await addFeed($, { id: e.tool_use_id, kind: label.kind, label: label.label, at: now })
-    if (SKYSUITE_TOOL.test(tool) && /__open_skill$/.test(tool)) {
+    if (skysuiteToolName(tool) === 'open_skill') {
       const name = short(openedName(String(input.name ?? ''), ran, await read($, skills)), 80)
       const before = await read($, opened)
       if (name && !before.some(s => norm(s) === norm(name))) {
@@ -611,7 +637,7 @@ export const register: Register = on => {
       }
     }
     // A SkySuite tool that just worked means the connector is back: read the skill list again.
-    if (SKYSUITE_TOOL.test(tool)) {
+    if (skysuiteToolName(tool) != null) {
       const l = await read($, load)
       if (l.status !== 'ok' && !loading) void ensureLoaded($, false)
     }
