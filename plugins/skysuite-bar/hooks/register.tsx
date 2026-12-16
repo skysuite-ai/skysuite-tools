@@ -709,7 +709,7 @@ export const register: Register = on => {
     const nav = (key: string, label: string, icon: string, onPress: () => void, dim?: boolean, color?: string) =>
       Svg ? (
         <Button key={key} label={label} plain onPress={onPress}>
-          <Box key={`${key}-pill`} flexDirection="row" alignItems="center" gap={1} paddingX={1} backgroundColor="#EBEBEB" hover={{ backgroundColor: '#E0E0E0' }}>
+          <Box key={`${key}-pill`} flexDirection="row" alignItems="center" gap={1} paddingX={1} backgroundColor={pc ? pc.bg : '#EBEBEB'} hover={{ backgroundColor: pc ? '#FFFFFF' : '#E0E0E0' }}>
             <Svg source={navIcon(icon)} alt={label} width={12} height={12} />
             <Text dimColor={dim} color={color}>{label}</Text>
           </Box>
@@ -733,7 +733,7 @@ export const register: Register = on => {
       u.weekly?.detail,
     ].filter((x): x is string => !!x) : []
     const column = (key: string, heading: string, groups: Sheet['opened']) => (
-      <Box key={key} flexDirection="column" flexGrow={1} flexShrink={1} width="50%" gap={1}>
+      <Box key={key} flexDirection="column" flexShrink={1} gap="xs">
         <Text key={`${key}-h`} bold>{heading}</Text>
         {groups.map((g, gi) => (
           <Box key={`${key}-g${gi}`} flexDirection="column">
@@ -746,8 +746,8 @@ export const register: Register = on => {
       </Box>
     )
     return (
-      <Box flexDirection="column">
-        <Box flexDirection="row" gap={1} alignItems="center" paddingX={pc ? 1 : 0} backgroundColor={pc?.bg}>
+      <Box flexDirection="column" padding={pc ? 'xs' : 0} backgroundColor={pc?.bg}>
+        <Box flexDirection="row" gap={1} alignItems="center">
           <Text color="#2E9BF0" bold>☁ SkySuite</Text>
           {nav('sky-pipe', 'Deals', NAV_ICONS.deals, show('list_pipeline', 'Deals'))}
           {nav('sky-todos', 'To-dos', NAV_ICONS.todos, show('show_todos', 'To-dos'))}
@@ -794,12 +794,12 @@ export const register: Register = on => {
           </Box>
         )}
         {s && (
-          <Box flexDirection="column" marginTop={1} paddingX={1} gap={1}>
+          <Box flexDirection="column" marginTop="xs" paddingX={1} gap="sm">
             <Box flexDirection="column">
               <Text color={l.status === 'ok' ? 'success' : l.status === 'failed' ? 'error' : undefined} dimColor={l.status === 'pending'}>{short(connectionText(l), 160)}</Text>
               {facts.length > 0 && <Text dimColor>{facts.join('  ·  ')}</Text>}
             </Box>
-            <Box flexDirection="row" gap={2}>
+            <Box flexDirection="row" gap="xl">
               {column('sky-col-open', 'Opened', s.opened)}
               {column('sky-col-session', 'This session', s.session)}
             </Box>

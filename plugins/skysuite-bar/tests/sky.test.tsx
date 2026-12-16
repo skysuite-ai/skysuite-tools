@@ -416,6 +416,11 @@ test('Agents: picking one tints the bar, names it, and each prompt tells Claude 
   await ui.unmount()
   const desk = await $.ui.mount({ plugin: 'skysuite-bar', surface: 'desktop', component: 'AbovePrompt', props: { bodyColumns: 160 } } as any)
   expect(await desk.find({ type: 'Text', text: /● Otto/ })).toBeDefined()
+  // The whole bar takes the agent's tint: the outer box and every button, no grey left.
+  const boxes = (await desk.findAll({ type: 'Box' })) as any[]
+  const bgs = boxes.map(x => x.props?.backgroundColor).filter(Boolean)
+  expect(bgs[0]).toBe('#FFF1E6') // Otto's tint
+  expect(bgs.filter(c => c !== bgs[0])).toEqual(['#C2410C']) // only his own pill stands out
   await desk.press({ key: 'sky-agents' })
   expect(await desk.find({ type: 'Text', text: /^✓ Otto$/ })).toBeDefined()
   await desk.press({ key: 'sky-agents' })
