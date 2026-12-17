@@ -596,8 +596,8 @@ async function loadSkills($: any, patient: boolean) {
   // One pop-up per failure, not one per retry.
   if (!toldFailure) {
     toldFailure = true
+    // Quiet on purpose: no pop-up. The bar greys out Activity; /skysuite-status gives the reason.
     await addFeed($, { id: `load-${now}`, kind: 'block', label: `SkySuite not reachable: ${error}`, at: now })
-    $.ui.toast('SkySuite is not reachable. See the SkySuite bar.')
   }
 }
 
@@ -838,7 +838,9 @@ export const register: Register = on => {
     }
     const toggle = () => update($, tab, cur => (cur.startsWith('Session') ? '' : 'Session'))
     const toggleAgents = () => update($, tab, cur => (cur === 'Agents' ? '' : 'Agents'))
-    const open = t.startsWith('Session')
+    // Until SkySuite connects, Activity is greyed out and does nothing when pressed.
+    const live = l.status === 'ok'
+    const open = live && t.startsWith('Session')
     const pickOpen = t === 'Agents'
     const agentList = await read($, agents)
     const pick = await read($, chosen)
@@ -851,7 +853,6 @@ export const register: Register = on => {
       await addFeed($, { id: `agent-${now}`, kind: 'pull', label: name ? `Working as ${name}` : 'Back to Auto: Claude picks the agent', at: now })
       $.ui.toast(name ? `SkySuite: talking to ${name}` : 'SkySuite: Auto (Claude picks the agent)')
     }
-    const summary = l.status === 'failed' ? ' ✗ not reachable' : l.status === 'pending' ? ' · connecting…' : ''
     const tone = (x: Item) => (x.tone === 'good' ? 'success' : x.tone === 'bad' ? 'error' : undefined)
     // Each button with the website's own icon for that section, where the surface draws pictures (not the terminal).
     // The icon sits inside the button: a plain (chromeless) card whose own grey Box is the button, so the
@@ -960,7 +961,7 @@ export const register: Register = on => {
           ) : (
             nav('sky-agents', `${pickOpen ? '▾' : '▸'} Agents`, NAV_ICONS.agents, toggleAgents)
           )}
-          {nav('sky-activity', `${open ? '▾' : '▸'} Activity${summary}`, NAV_ICONS.activity, toggle, l.status !== 'failed', l.status === 'failed' ? 'error' : undefined)}
+          {nav('sky-activity', `${open ? '▾' : '▸'} Activity`, NAV_ICONS.activity, live ? toggle : () => {}, !live)}
           {ring('sky-ctx', u.context, 'C')}
           {ring('sky-week', u.weekly, 'W')}
         </Box>

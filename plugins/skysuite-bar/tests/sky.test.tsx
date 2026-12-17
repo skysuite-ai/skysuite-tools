@@ -165,7 +165,7 @@ test('a connector that never connects fails only after the wait', async ($, on) 
   expect(toasts(calls)).toBe(0)
   expect(await status($)).toContain('still connecting')
   await clock.advance(70_000)
-  expect(toasts(calls)).toBe(1)
+  expect(toasts(calls)).toBe(0)
   expect(await status($)).toContain('not reachable')
 })
 
@@ -279,18 +279,33 @@ test('bar and tags render', async ($, on) => {
   }
 })
 
-test('failed load: one pop-up, and prompts retry only after the back-off', async ($, on) => {
+test('failed load: no pop-up, and prompts retry only after the back-off', async ($, on) => {
   const { calls, clock } = world(on, { skills: 'error' })
   await start($, clock, 10_000)
   const after = listCalls(calls)
   await submit($, clock, 'two'); await submit($, clock, 'three')
   expect(listCalls(calls)).toBe(after)
-  expect(toasts(calls)).toBe(1)
+  expect(toasts(calls)).toBe(0)
   await clock.advance(20_000)
   await submit($, clock, 'four')
   await clock.advance(10)
   expect(listCalls(calls)).toBe(after + 1)
-  expect(toasts(calls)).toBe(1)
+  expect(toasts(calls)).toBe(0)
+})
+
+test('not connected: Activity is greyed out, shows no red X, and does not open', async ($, on) => {
+  const { clock } = world(on, { skills: 'error' })
+  await start($, clock, 10_000)
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ plugin: 'skysuite-bar', surface, component: 'AbovePrompt', props: { bodyColumns: 120 } } as any)
+    expect(await ui.find({ type: 'Text', text: /not reachable|✗/ })).toBeUndefined()
+    await ui.press({ key: 'sky-activity' })
+    expect(await ui.find({ type: 'Text', text: /^What Claude did$/ })).toBeUndefined()
+    const act = await ui.find({ type: 'Text', text: /Activity$/ })
+    expect(act?.props?.dimColor).toBe(true)
+    expect(act?.props?.color).toBeUndefined()
+    await ui.unmount()
+  }
 })
 
 test('opened pages show their title, not their id', async ($, on) => {
