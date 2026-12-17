@@ -165,7 +165,7 @@ test('a connector that never connects fails only after the wait', async ($, on) 
   expect(toasts(calls)).toBe(0)
   expect(await status($)).toContain('still connecting')
   await clock.advance(70_000)
-  expect(toasts(calls)).toBe(1)
+  expect(toasts(calls)).toBe(0)
   expect(await status($)).toContain('not reachable')
 })
 
@@ -202,6 +202,23 @@ test('finds the connector the desktop app lists under an id, and counts its skil
   expect(calls).toContain(`${id}/list_skills`)
   await $.tool.call({ tool: `mcp__${id}__open_skill`, name: 'Email Rules' } as any)
   expect(await status($)).toContain('Skills open: Email Rules')
+})
+
+test('waits past a minute for a connector listed under an id that is still connecting', async ($, on) => {
+  const id = 'badd72f2-8e18-4dac-8ede-2414b69d95f8'
+  const { calls, clock } = world(on, {
+    skills: ALL_RULES,
+    skyServer: id,
+    connectAt: 90_000,
+    servers: [
+      { name: '7a4c360f-ce9d-49f9-9bd5-d8d35db8a75f', state: 'connected' },
+      { name: id, state: 'connected' },
+    ],
+  })
+  await start($, clock, 5000)
+  await clock.advance(120_000)
+  expect(toasts(calls)).toBe(0)
+  expect(await status($)).toContain('SkySuite connected')
 })
 
 test('says to sign in when the engine lists the connector as needing sign-in', async ($, on) => {
@@ -262,18 +279,33 @@ test('bar and tags render', async ($, on) => {
   }
 })
 
-test('failed load: one pop-up, and prompts retry only after the back-off', async ($, on) => {
+test('failed load: no pop-up, and prompts retry only after the back-off', async ($, on) => {
   const { calls, clock } = world(on, { skills: 'error' })
   await start($, clock, 10_000)
   const after = listCalls(calls)
   await submit($, clock, 'two'); await submit($, clock, 'three')
   expect(listCalls(calls)).toBe(after)
-  expect(toasts(calls)).toBe(1)
+  expect(toasts(calls)).toBe(0)
   await clock.advance(20_000)
   await submit($, clock, 'four')
   await clock.advance(10)
   expect(listCalls(calls)).toBe(after + 1)
-  expect(toasts(calls)).toBe(1)
+  expect(toasts(calls)).toBe(0)
+})
+
+test('not connected: Activity is greyed out, shows no red X, and does not open', async ($, on) => {
+  const { clock } = world(on, { skills: 'error' })
+  await start($, clock, 10_000)
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ plugin: 'skysuite-bar', surface, component: 'AbovePrompt', props: { bodyColumns: 120 } } as any)
+    expect(await ui.find({ type: 'Text', text: /not reachable|✗/ })).toBeUndefined()
+    await ui.press({ key: 'sky-activity' })
+    expect(await ui.find({ type: 'Text', text: /^What Claude did$/ })).toBeUndefined()
+    const act = await ui.find({ type: 'Text', text: /Activity$/ })
+    expect(act?.props?.dimColor).toBe(true)
+    expect(act?.props?.color).toBeUndefined()
+    await ui.unmount()
+  }
 })
 
 test('opened pages show their title, not their id', async ($, on) => {
