@@ -204,6 +204,23 @@ test('finds the connector the desktop app lists under an id, and counts its skil
   expect(await status($)).toContain('Skills open: Email Rules')
 })
 
+test('waits past a minute for a connector listed under an id that is still connecting', async ($, on) => {
+  const id = 'badd72f2-8e18-4dac-8ede-2414b69d95f8'
+  const { calls, clock } = world(on, {
+    skills: ALL_RULES,
+    skyServer: id,
+    connectAt: 90_000,
+    servers: [
+      { name: '7a4c360f-ce9d-49f9-9bd5-d8d35db8a75f', state: 'connected' },
+      { name: id, state: 'connected' },
+    ],
+  })
+  await start($, clock, 5000)
+  await clock.advance(120_000)
+  expect(toasts(calls)).toBe(0)
+  expect(await status($)).toContain('SkySuite connected')
+})
+
 test('says to sign in when the engine lists the connector as needing sign-in', async ($, on) => {
   const { clock } = world(on, { servers: [{ name: 'claude.ai SkySuite', state: 'needs-auth' }] })
   await start($, clock, 10_000)

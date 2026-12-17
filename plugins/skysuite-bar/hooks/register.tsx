@@ -26,6 +26,9 @@ import type { AgentList, FeedItem, LoadedItem, LoadState, SkillList } from '../t
 // Loading. At session start the connector is often still connecting, so the first load waits for it
 // (backing off between tries) and only reports a failure once the wait is over.
 const CONNECT_WAIT_MS = 60_000
+// While the engine still lists connectors as connecting and none is named SkySuite (the desktop app
+// lists claude.ai connectors under an id), SkySuite may be one of them: wait this long instead.
+const CONNECT_WAIT_PENDING_MS = 240_000
 const START_BACKOFF_MS = [1000, 2000, 4000, 8000, 15_000, 30_000]
 const REAL_ERROR_TRIES = 3
 // Each connector call gets a short timeout, so a hung connector cannot stall anything.
@@ -153,7 +156,7 @@ const MISSING = /no such server|server not found|unknown server|not connected|no
 
 // names: servers to call. probe: other connected servers that may be SkySuite under an id name,
 // tried only with the skill-list check, whose reply proves it is SkySuite.
-type ServerPlan = { names: string[]; probe: string[]; problem?: string }
+type ServerPlan = { names: string[]; probe: string[]; problem?: string; pending?: boolean }
 
 // The SkySuite servers to call, from the engine's own server list. Where the host serves no list,
 // or the list does not hold the connector yet, the usual names are tried.
@@ -170,7 +173,8 @@ async function skysuiteServers($: any): Promise<ServerPlan> {
     const probe = list
       .filter(s => s?.state === 'connected' && !/admin/i.test(String(s.name)) && !learned.includes(s.name))
       .map(s => String(s.name))
-    return { names: [...new Set([...learned, ...FALLBACK_SERVERS])], probe }
+    const pending = list.some(s => s?.state === 'pending' && !/admin/i.test(String(s.name)))
+    return { names: [...new Set([...learned, ...FALLBACK_SERVERS])], probe, pending }
   }
   const connected = sky.filter(s => s.state === 'connected').map(s => s.name)
   if (connected.length || sky.some(s => s.state === 'pending')) return { names: connected, probe: [] }
@@ -186,7 +190,7 @@ async function withTimeout<T>($: any, work: Promise<T>, ms: number, what: string
   return Promise.race([work, timer])
 }
 
-type Attempt = { ok: true; body: string } | { ok: false; error: string; real: boolean }
+type Attempt = { ok: true; body: string } | { ok: false; error: string; real: boolean; pending?: boolean }
 
 // One try at a SkySuite tool on each SkySuite server, first answer wins. On failure it keeps the
 // first real error from a server that exists, not the last "no such server".
@@ -212,7 +216,7 @@ async function callOnce($: any, tool: string, args: Record<string, unknown>, acc
   if (real) return { ok: false, error: real, real: true }
   if (plan.problem) return { ok: false, error: plan.problem, real: true }
   const tried = [...plan.names, ...(tool === 'list_skills' ? plan.probe : [])]
-  return { ok: false, error: `SkySuite connector not found (tried ${short(tried.join(', ') || 'none', 120)})`, real: false }
+  return { ok: false, error: `SkySuite connector not found (tried ${short(tried.join(', ') || 'none', 120)})`, real: false, pending: plan.pending }
 }
 
 async function callSkySuite($: any, tool: string, args: Record<string, unknown>): Promise<any> {
@@ -546,7 +550,7 @@ async function loadSkills($: any, patient: boolean) {
     tries++
     if (attempt.ok || !patient) break
     const waited = (await $.clock.now()) - started
-    if (attempt.real ? tries >= REAL_ERROR_TRIES : waited >= CONNECT_WAIT_MS) break
+    if (attempt.real ? tries >= REAL_ERROR_TRIES : waited >= (attempt.pending ? CONNECT_WAIT_PENDING_MS : CONNECT_WAIT_MS)) break
     await $.clock.sleep(START_BACKOFF_MS[Math.min(tries - 1, START_BACKOFF_MS.length - 1)] ?? 1000)
   }
 
